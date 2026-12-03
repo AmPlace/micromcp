@@ -7,7 +7,8 @@
 | 项 | 状态 |
 |---|---|
 | native 编译 + 协议回归 | ✅ 17/17（`test_micromcp.py`）+ 32/32 客户端兼容（`test_client_compat.py`） |
-| ARM 交叉编译 | ✅ 静态 67KB（strip 后），ELF32 ARM EABI5 / soft-float / 无 NEEDED |
+| ARM 交叉编译 | ✅ 静态 65KB（strip 后），ELF32 ARM EABI5 / soft-float / 无 NEEDED |
+| **真机验证** | ✅ WR800 取得 root，MicroMCP stdio/HTTP 均跑通，RSS 104-136KB，无泄漏；详见 DEPLOYMENT.md |
 | qemu-arm 实跑协议 | ✅ initialize / status 等工具在 ARM 环境正确返回 |
 | 实机运行权限 | ⏳ 待验证（需一次性 USB 接入切 debug 拿 shell，见 research/10） |
 | 原厂 eSIM/热点 | 不影响：不刷机、不改分区、只读 API + 可选写短信 |

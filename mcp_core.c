@@ -11,6 +11,18 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 
+/* ---------- 全局工作缓冲（bss，不占栈：设备栈仅 128KB） ---------- */
+static jtok g_arg_tokens[MCP_MAX_TOKENS];
+static char g_r[MCP_BUF+512];
+static char g_args[MCP_BUF];
+static char g_payload[MCP_BUF];
+static char g_wrapped[MCP_BUF+512];
+static char g_line[MCP_BUF];
+static char g_req[MCP_BUF];
+static char g_res[MCP_BUF];
+static char g_r2[MCP_BUF+512];
+static char g_out[MCP_BUF+512];
+
 /* ---------- 缓冲追加 ---------- */
 void mcp_appf(char *b, int *len, int cap, const char *fmt, ...) {
     va_list ap; int n;
@@ -96,19 +108,19 @@ static int arg_token(const char*args,const char*key,jtok*t,int*nt){
     return mcp_jkey(args,t,*nt,0,key);
 }
 int mcp_arg_int(const char*args,const char*key,int def){
-    jtok t[MCP_MAX_TOKENS];int n=0,k;
+    jtok *t=g_arg_tokens;int n=0,k;
     k=arg_token(args,key,t,&n); if(k<0)return def;
     return mcp_jint(args,&t[k]);
 }
 int mcp_arg_bool(const char*args,const char*key,int def){
-    jtok t[MCP_MAX_TOKENS];int n=0,k=arg_token(args,key,t,&n);char v[16]={0};
+    jtok *t=g_arg_tokens;int n=0,k=arg_token(args,key,t,&n);char v[16]={0};
     if(k<0)return def; mcp_jstr(args,&t[k],v,sizeof(v));
     if(!strcmp(v,"true")||!strcmp(v,"1"))return 1;
     if(!strcmp(v,"false")||!strcmp(v,"0"))return 0;
     return def;
 }
 void mcp_arg_str(const char*args,const char*key,char*out,int cap,const char*def){
-    jtok t[MCP_MAX_TOKENS];int n=0,k=arg_token(args,key,t,&n);
+    jtok *t=g_arg_tokens;int n=0,k=arg_token(args,key,t,&n);
     if(k<0){snprintf(out,cap,"%s",def?def:"");return;}
     mcp_jstr(args,&t[k],out,cap);
 }
@@ -141,7 +153,7 @@ static void wrap_content(char*dst,int cap,const char*payload,int is_err){
     mcp_appf(dst,&o,cap,"}");
 }
 void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
-    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse(req,t,MCP_MAX_TOKENS);
+    jtok *t=g_arg_tokens;int n=mcp_jparse(req,t,MCP_MAX_TOKENS);
     int id=0,has_id=0,params=-1;char mname[64]={0};
     if(n<=0){snprintf(out,cap,"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");return;}
     {int k=mcp_jkey(req,t,n,0,"id");if(k>=0){id=mcp_jint(req,&t[k]);has_id=1;}}
@@ -151,7 +163,7 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
     if(!has_id){out[0]=0;return;}
 
     if(!strcmp(mname,"initialize")){
-        char r[MCP_BUF];int o=0;
+        char *r=g_r;int o=0;
         /* 版本协商：客户端请求的版本若受支持则回显 */
         char ver[32]="2024-11-05";
         if(params>=0){int k=mcp_jkey(req,t,n,params,"protocolVersion");
@@ -159,47 +171,47 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
                 if(!strcmp(pv,"2025-06-18")||!strcmp(pv,"2025-03-26")||!strcmp(pv,"2024-11-05")||!strcmp(pv,"2024-10-07"))
                     snprintf(ver,sizeof(ver),"%s",pv);}}
         snprintf(s->protocol,sizeof(s->protocol),"%s",ver);
-        mcp_appf(r,&o,sizeof(r),"{\"protocolVersion\":\"%s\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"micromcp\",\"version\":\"0.2.0\"},\"instructions\":\"WR800 read-only node; call wr800_capabilities first.\"}",ver);
+        mcp_appf(r,&o,MCP_BUF,"{\"protocolVersion\":\"%s\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"micromcp\",\"version\":\"0.2.0\"},\"instructions\":\"WR800 read-only node; call wr800_capabilities first.\"}",ver);
         rpc_ok(id,r,out,cap);return;
     }
     if(!strcmp(mname,"ping")){rpc_ok(id,NULL,out,cap);return;}
     if(!strcmp(mname,"tools/list")){
-        char r[MCP_BUF];int o=0;mcp_appf(r,&o,sizeof(r),"{\"tools\":[");
+        char *r=g_r;int o=0;mcp_appf(r,&o,MCP_BUF,"{\"tools\":[");
         for(int i=0;i<s->ntools;i++){
             mcp_tool_t*tl=&s->tools[i];
-            if(i)mcp_appf(r,&o,sizeof(r),",");
-            mcp_appf(r,&o,sizeof(r),"{\"name\":");mcp_appj(r,&o,sizeof(r),tl->name);
-            mcp_appf(r,&o,sizeof(r),",\"description\":");
-            {char d[200];snprintf(d,sizeof(d),"[%s] WR800 %s",cap_name(tl->cap),tl->name);mcp_appj(r,&o,sizeof(r),d);}
-            mcp_appf(r,&o,sizeof(r),",\"inputSchema\":");mcp_appf(r,&o,sizeof(r),"%s",tl->schema);
-            mcp_appf(r,&o,sizeof(r),",\"annotations\":{\"readOnlyHint\":%d,\"destructiveHint\":false}}",tl->read_only);
+            if(i)mcp_appf(r,&o,MCP_BUF,",");
+            mcp_appf(r,&o,MCP_BUF,"{\"name\":");mcp_appj(r,&o,MCP_BUF,tl->name);
+            mcp_appf(r,&o,MCP_BUF,",\"description\":");
+            {char d[200];snprintf(d,sizeof(d),"[%s] WR800 %s",cap_name(tl->cap),tl->name);mcp_appj(r,&o,MCP_BUF,d);}
+            mcp_appf(r,&o,MCP_BUF,",\"inputSchema\":");mcp_appf(r,&o,MCP_BUF,"%s",tl->schema);
+            mcp_appf(r,&o,MCP_BUF,",\"annotations\":{\"readOnlyHint\":%d,\"destructiveHint\":false}}",tl->read_only);
         }
-        mcp_appf(r,&o,sizeof(r),"]}");rpc_ok(id,r,out,cap);return;
+        mcp_appf(r,&o,MCP_BUF,"]}");rpc_ok(id,r,out,cap);return;
     }
     if(!strcmp(mname,"tools/call")){
-        char name[64]={0};char args[MCP_BUF]={0};
+        char name[64]={0};char *args=g_args;
         if(params>=0){
             int k=mcp_jkey(req,t,n,params,"name");if(k>=0)mcp_jstr(req,&t[k],name,sizeof(name));
             k=mcp_jkey(req,t,n,params,"arguments");
             if(k>=0){ /* 把 arguments 对象原文拷出 */
-                int st=t[k].start,en=t[k].end;if(en-st<(int)sizeof(args)){memcpy(args,req+st,en-st);args[en-st]=0;}}
+                int st=t[k].start,en=t[k].end;if(en-st<(int)MCP_BUF){memcpy(args,req+st,en-st);args[en-st]=0;}}
         }
         int ti=mcp_find_tool(s,name);
         if(ti<0){char r[160];snprintf(r,sizeof(r),"{\"content\":[{\"type\":\"text\",\"text\":\"unknown tool\"}],\"isError\":true}");rpc_ok(id,r,out,cap);return;}
         mcp_tool_t*tl=&s->tools[ti];
         if(tl->need_write_flag&&!s->allow_write){
             char r[256];snprintf(r,sizeof(r),"{\"content\":[{\"type\":\"text\",\"text\":\"write tool disabled: start with --allow-write\"}],\"isError\":true}");rpc_ok(id,r,out,cap);return;}
-        char payload[MCP_BUF]={0};int err=tl->call(s->ctx,args,payload,sizeof(payload));
-        char r[MCP_BUF+256];
-        if(err){snprintf(r,sizeof(r),"%s",payload);}
+        char *payload=g_payload;payload[0]=0;int err=tl->call(s->ctx,args,payload,MCP_BUF);
+        char *r=g_r2;
+        if(err){snprintf(r,MCP_BUF,"%s",payload);}
         else{
             /* 在结果对象末尾 } 前插入 _capability 标记 */
             int e=(int)strlen(payload);while(e>0&&(payload[e-1]==' '||payload[e-1]=='\n'))e--;
             if(e>0&&payload[0]=='{'&&payload[e-1]=='}'){
-                snprintf(r,sizeof(r),"%.*s,\"_capability\":\"%s\"}",e-1,payload,cap_name(tl->cap));
-            } else snprintf(r,sizeof(r),"%s",payload);
+                snprintf(r,MCP_BUF,"%.*s,\"_capability\":\"%s\"}",e-1,payload,cap_name(tl->cap));
+            } else snprintf(r,MCP_BUF,"%s",payload);
         }
-        char wrapped[MCP_BUF+512];wrap_content(wrapped,sizeof(wrapped),r,err);
+        char *wrapped=g_wrapped;wrap_content(wrapped,sizeof(g_wrapped),r,err);
         rpc_ok(id,wrapped,out,cap);return;
     }
     if(!strcmp(mname,"resources/list")||!strcmp(mname,"prompts/list")){
@@ -210,9 +222,9 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
 
 /* ---------- 传输 ---------- */
 void mcp_serve_stdio(mcp_server_t*s){
-    char line[MCP_BUF];
-    while(fgets(line,sizeof(line),stdin)){
-        char out[MCP_BUF+256];out[0]=0;mcp_handle(s,line,out,sizeof(out));
+    char *line=g_line;
+    while(fgets(line,MCP_BUF,stdin)){
+        char *out=g_out;out[0]=0;mcp_handle(s,line,out,MCP_BUF+512);
         if(out[0]){printf("%s\n",out);fflush(stdout);}
     }
 }
@@ -225,7 +237,7 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
     fprintf(stderr,"micromcp HTTP on %s:%d/mcp\n",host,port);
     while(1){
         int c=accept(srv,NULL,NULL);if(c<0)continue;
-        char req[MCP_BUF];int total=0,n;
+        char *req=g_req;int total=0,n;
         while(total<MCP_BUF-1&&(n=read(c,req+total,MCP_BUF-1-total))>0){
             total+=n;
             char*p=strstr(req,"\r\n\r\n");
@@ -234,15 +246,15 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
         req[total]=0;
         char*body=strstr(req,"\r\n\r\n");body=body?body+4:"";
         int auth=!s->token[0]||strstr(req,s->token)?1:0;
-        char out[MCP_BUF+512];
+        char *out=g_out;
         if(strncmp(req,"GET ",4)==0){
-            if(auth)snprintf(out,sizeof(out),"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"ok\":true,\"srv\":\"mm\"}");
-            else snprintf(out,sizeof(out),"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            if(auth)snprintf(out,MCP_BUF+512,"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"ok\":true,\"srv\":\"mm\"}");
+            else snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         }else if(!auth){
-            snprintf(out,sizeof(out),"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         }else{
-            char res[MCP_BUF];mcp_handle(s,body,res,sizeof(res));
-            snprintf(out,sizeof(out),"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",(int)strlen(res),res);
+            char *res=g_res;mcp_handle(s,body,res,MCP_BUF);
+            snprintf(out,MCP_BUF+512,"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",(int)strlen(res),res);
         }
         write(c,out,strlen(out));close(c);
     }

@@ -147,29 +147,45 @@ static void mask_number(const char *n, char *out, int cap) {
 }
 
 
+/* ---------- 全局工作缓冲（bss，不占栈：设备栈仅 128KB） ---------- */
+static jtok g_t[MCP_MAX_TOKENS];
+static char g_raw[DEV_BUF];
+static char g_full[DEV_BUF];
+static char g_reqbuf[DEV_BUF];
+static char g_fld[MCP_BUF];
+static char g_q[2048];
+static char g_body[2048];
+static char g_dec[512];
+static char g_hx[1024];
+static char g_va[512];
+static char g_body2[2048];
+static char g_outbuf[DEV_BUF];
+
 /* ---------- HTTP 客户端 ---------- */
 static int http_req(wr800_ctx_t*c,const char*method,const char*path,const char*body,char*out,int cap){
-    struct sockaddr_in sa;int fd,n,total=0;char req[DEV_BUF];
+    struct sockaddr_in sa;int fd,n,total=0;char *req=g_reqbuf;
     fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;
     memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons(c->port);
     if(inet_pton(AF_INET,c->host,&sa.sin_addr)!=1){struct hostent*he=gethostbyname(c->host);if(he)memcpy(&sa.sin_addr,he->h_addr,4);}
     if(connect(fd,(struct sockaddr*)&sa,sizeof(sa))<0){close(fd);return -1;}
     int bl=body?(int)strlen(body):0;
-    int rl=snprintf(req,sizeof(req),"%s %s HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",method,path,c->host,c->port,bl,body?body:"");
+    int rl=snprintf(req,DEV_BUF,"%s %s HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",method,path,c->host,c->port,bl,body?body:"");
     if(write(fd,req,rl)<0){close(fd);return -1;}
     while((n=read(fd,out+total,cap-total-1))>0){total+=n;if(total>=cap-1)break;}
     close(fd);out[total]=0;
-    char*p=strstr(out,"\r\n\r\n");if(p)memmove(out,p+4,strlen(p+4)+1);
+    char*p=strstr(out,"\r\n\r\n");
+    if(p) memmove(out,p+4,strlen(p+4)+1);
+    else { p=strstr(out,"\n\n"); if(p) memmove(out,p+2,strlen(p+2)+1); }
     return total;
 }
 static int dev_get(wr800_ctx_t*c,const char*q,char*out,int cap){char p[1024];snprintf(p,sizeof(p),"/reqproc/proc_get?%s",q);return http_req(c,"GET",p,NULL,out,cap);}
 static int dev_post(wr800_ctx_t*c,const char*b,char*out,int cap){return http_req(c,"POST","/reqproc/proc_post",b,out,cap);}
 static int ensure_login(wr800_ctx_t*c){
-    char b64[96],body[256],out[DEV_BUF];time_t now=time(NULL);
+    char b64[96];char *body=g_body2;char *out=g_outbuf;time_t now=time(NULL);
     if(c->login_ts&&now-c->login_ts<600)return 0;
     b64enc((const unsigned char*)c->password,(int)strlen(c->password),b64);
-    snprintf(body,sizeof(body),"goformId=LOGIN&password=%s",b64);
-    if(dev_post(c,body,out,sizeof(out))<0)return -1;
+    snprintf(body,2048,"goformId=LOGIN&password=%s",b64);
+    if(dev_post(c,body,out,DEV_BUF)<0)return -1;
     if(strstr(out,"\"result\"")&&strstr(out,"\"0\"")){c->login_ts=now;return 0;}
     return -1;
 }
@@ -185,11 +201,11 @@ void wr800_init(wr800_ctx_t*c,const char*host,const char*password,int allow_writ
 
 /* ---------- 字段序列化辅助 ---------- */
 static void put_val(char*out,int*o,int cap,const char*js,const jtok*t,int k){
-    if(t[k].type==JT_STR){char v[512];mcp_jstr(js,&t[k],v,sizeof(v));mcp_appj(out,o,cap,v);}
+    if(t[k].type==JT_STR){char *v=g_va;mcp_jstr(js,&t[k],v,DEV_BUF);mcp_appj(out,o,cap,v);}
     else{int kn=t[k].end-t[k].start;if(*o+kn<cap){memcpy(out+*o,js+t[k].start,kn);*o+=kn;}else mcp_appf(out,o,cap,"\"\"");}
 }
 static void put_fields(char*out,int cap,const char*js){
-    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse(js,t,MCP_MAX_TOKENS),o=0,first=1;
+    jtok *t=g_t;int n=mcp_jparse(js,t,MCP_MAX_TOKENS),o=0,first=1;
     if(n<=0){snprintf(out,cap,"{}");return;}
     out[o++]='{';
     for(int i=0;i<n;i++){
@@ -221,16 +237,16 @@ static int t_capabilities(void*ctx,const char*args,char*out,int cap){
     return 0;
 }
 static int t_status(void*ctx,const char*args,char*out,int cap){
-    wr800_ctx_t*c=ctx;(void)args;char raw[DEV_BUF];
+    wr800_ctx_t*c=ctx;(void)args;char *raw=g_raw;
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_get(c,"multi_data=1&cmd=loginfo,cr_version,wa_version,hw_version,modem_main_state,network_type,sub_network_type,network_provider,signalbar,ppp_status,wan_ipaddr,battery_vol_percent,battery_charging,wifi_cur_state,sms_unread_num,sim_imsi",raw,sizeof(raw));
+    dev_get(c,"multi_data=1&cmd=loginfo,cr_version,wa_version,hw_version,modem_main_state,network_type,sub_network_type,network_provider,signalbar,ppp_status,wan_ipaddr,battery_vol_percent,battery_charging,wifi_cur_state,sms_unread_num,sim_imsi",raw,DEV_BUF);
     put_fields(out,cap,raw);return 0;
 }
 static int t_device_info(void*ctx,const char*args,char*out,int cap){
-    wr800_ctx_t*c=ctx;(void)args;char raw[DEV_BUF];
+    wr800_ctx_t*c=ctx;(void)args;char *raw=g_raw;
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_get(c,"multi_data=1&cmd=ziccid,imei,imsi,sim_imsi,cr_version,hw_version,msisdn",raw,sizeof(raw));
-    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse(raw,t,MCP_MAX_TOKENS),o=0,first=1;
+    dev_get(c,"multi_data=1&cmd=ziccid,imei,imsi,sim_imsi,cr_version,hw_version,msisdn",raw,DEV_BUF);
+    jtok *t=g_t;int n=mcp_jparse(raw,t,MCP_MAX_TOKENS),o=0,first=1;
     static const char*keys[]={"cr_version","wa_version","hw_version","imei","msisdn"};
     if(n<=0){snprintf(out,cap,"{}");return 0;}
     out[o++]='{';
@@ -244,9 +260,9 @@ static int t_device_info(void*ctx,const char*args,char*out,int cap){
 }
 static int t_network(void*ctx,const char*args,char*out,int cap){
     int detail=mcp_arg_bool(args,"detail",0);
-    char full[DEV_BUF];int r=t_status(ctx,args,full,sizeof(full));if(r)return r;
+    char *full=g_full;int r=t_status(ctx,args,full,DEV_BUF);if(r)return r;
     if(detail){snprintf(out,cap,"%s",full);return 0;}
-    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse(full,t,MCP_MAX_TOKENS),o=0;
+    jtok *t=g_t;int n=mcp_jparse(full,t,MCP_MAX_TOKENS),o=0;
     static const char*keys[]={"network_type","sub_network_type","network_provider","modem_main_state","ppp_status","wan_ipaddr","signalbar","simcard_roam"};
     out[o++]='{';
     for(int i=0;i<(int)(sizeof(keys)/sizeof(keys[0]));i++){
@@ -260,10 +276,10 @@ static int t_sms_list(void*ctx,const char*args,char*out,int cap){
     int limit=mcp_arg_int(args,"limit",20);if(limit<1)limit=1;if(limit>200)limit=200;
     int unread=mcp_arg_bool(args,"unread_only",0);
     char mask[16];mcp_arg_str(args,"mask",mask,sizeof(mask),"none");
-    char raw[DEV_BUF];
+    char *raw=g_raw;
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_get(c,"cmd=sms_data_total&page=0&data_per_page=50&mem_store=1&tags=10&order_by=order%20by%20id%20desc",raw,sizeof(raw));
-    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse(raw,t,MCP_MAX_TOKENS),o=0,shown=0;
+    dev_get(c,"cmd=sms_data_total&page=0&data_per_page=50&mem_store=1&tags=10&order_by=order%20by%20id%20desc",raw,DEV_BUF);
+    jtok *t=g_t;int n=mcp_jparse(raw,t,MCP_MAX_TOKENS),o=0,shown=0;
     int k=mcp_jkey(raw,t,n,0,"messages");
     if(k<0||t[k].type!=JT_ARR){snprintf(out,cap,"[]");return 0;}
     out[o++]='[';
@@ -292,22 +308,22 @@ static int t_sms_list(void*ctx,const char*args,char*out,int cap){
     mcp_appf(out,&o,cap,"]");return 0;
 }
 static int t_capacity(void*ctx,const char*args,char*out,int cap){
-    wr800_ctx_t*c=ctx;(void)args;char raw[DEV_BUF];
+    wr800_ctx_t*c=ctx;(void)args;char *raw=g_raw;
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_get(c,"cmd=sms_capacity_info",raw,sizeof(raw));
+    dev_get(c,"cmd=sms_capacity_info",raw,DEV_BUF);
     snprintf(out,cap,"%s",raw);return 0;
 }
 static int t_sms_unread(void*ctx,const char*args,char*out,int cap){
-    wr800_ctx_t*c=ctx;(void)args;char raw[DEV_BUF];
+    wr800_ctx_t*c=ctx;(void)args;char *raw=g_raw;
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_get(c,"cmd=sms_unread_num",raw,sizeof(raw));
+    dev_get(c,"cmd=sms_unread_num",raw,DEV_BUF);
     put_fields(out,cap,raw);return 0;
 }
 static int t_fields(void*ctx,const char*args,char*out,int cap,const char*def){
-    wr800_ctx_t*c=ctx;char fld[MCP_BUF];mcp_arg_str(args,"fields",fld,sizeof(fld),def);
-    char q[2048],raw[DEV_BUF];snprintf(q,sizeof(q),"multi_data=1&cmd=%s",fld);
+    wr800_ctx_t*c=ctx;char *fld=g_fld;mcp_arg_str(args,"fields",fld,MCP_BUF,def);
+    char *q=g_q,*raw=g_raw;snprintf(q,2048,"multi_data=1&cmd=%s",fld);
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_get(c,q,raw,sizeof(raw));snprintf(out,cap,"%s",raw);return 0;
+    dev_get(c,q,raw,DEV_BUF);snprintf(out,cap,"%s",raw);return 0;
 }
 static int t_signal(void*ctx,const char*args,char*out,int cap){
     return t_fields(ctx,args,out,cap,"rssi,rscp,lte_rsrp,lte_rsrq,lte_snr,cell_id,lte_pci,lte_sinr,lte_earfcn,tac_code,global_cell_id,cell_id_list");
@@ -319,10 +335,10 @@ static int t_sim_slot(void*ctx,const char*args,char*out,int cap){
     return t_fields(ctx,args,out,cap,"simcard_type,esimSlot,sim_slot");
 }
 static int t_scan(void*ctx,const char*args,char*out,int cap){
-    wr800_ctx_t*c=ctx;int only=mcp_arg_bool(args,"result_only",1);char raw[DEV_BUF];
+    wr800_ctx_t*c=ctx;int only=mcp_arg_bool(args,"result_only",1);char *raw=g_raw;
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    if(!only)dev_post(c,"goformId=SCAN_NETWORK",raw,sizeof(raw));
-    dev_get(c,"cmd=m_netselect_status,m_netselect_contents",raw,sizeof(raw));
+    if(!only)dev_post(c,"goformId=SCAN_NETWORK",raw,DEV_BUF);
+    dev_get(c,"cmd=m_netselect_status,m_netselect_contents",raw,DEV_BUF);
     snprintf(out,cap,"%s",raw);return 0;
 }
 static int t_probe(void*ctx,const char*args,char*out,int cap){
@@ -362,8 +378,8 @@ static int t_send(void*ctx,const char*args,char*out,int cap){
     hmac(c->secret,32,(const unsigned char*)b64,(int)strlen(b64),mac);
     for(int i=0;i<32;i++)sprintf(calc+i*2,"%02x",mac[i]);
     if(strcmp(calc,hex)){snprintf(out,cap,"{\"error\":\"invalid token\"}");return -1;}
-    unsigned char dec[512];int dl=b64dec(b64,dec);if(dl<0){snprintf(out,cap,"{\"error\":\"invalid token\"}");return -1;}dec[dl]=0;
-    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse((char*)dec,t,MCP_MAX_TOKENS);
+    unsigned char *dec=(unsigned char*)g_dec;int dl=b64dec(b64,dec);if(dl<0){snprintf(out,cap,"{\"error\":\"invalid token\"}");return -1;}dec[dl]=0;
+    jtok *t=g_t;int n=mcp_jparse((char*)dec,t,MCP_MAX_TOKENS);
     char tn[256]={0},tm[256]={0},tx[32]={0};int te=0;int k;
     if((k=mcp_jkey((char*)dec,t,n,0,"n"))>=0)mcp_jstr((char*)dec,&t[k],tn,sizeof(tn));
     if((k=mcp_jkey((char*)dec,t,n,0,"m"))>=0)mcp_jstr((char*)dec,&t[k],tm,sizeof(tm));
@@ -373,10 +389,10 @@ static int t_send(void*ctx,const char*args,char*out,int cap){
     if(te<(long)time(NULL)){snprintf(out,cap,"{\"error\":\"token expired\"}");return -1;}
     for(int i=0;i<c->used_n;i++)if(!strcmp(c->used_nonce[i],tx)){snprintf(out,cap,"{\"error\":\"token used\"}");return -1;}
     if(c->used_n<16){strncpy(c->used_nonce[c->used_n++],tx,39);}
-    char hx[1024];int h=0;for(size_t i=0;i<strlen(msg);i++)h+=snprintf(hx+h,sizeof(hx)-h,"%04X",(unsigned char)msg[i]);
-    char body[2048],raw[DEV_BUF];snprintf(body,sizeof(body),"goformId=SEND_SMS&notCallback=true&Number=%s&MessageBody=%s&encode_type=UNICODE&ID=-1",num,hx);
+    char *hx=g_hx;int h=0;for(size_t i=0;i<strlen(msg);i++)h+=snprintf(hx+h,1024-h,"%04X",(unsigned char)msg[i]);
+    char *body=g_body,*raw=g_raw;snprintf(body,2048,"goformId=SEND_SMS&notCallback=true&Number=%s&MessageBody=%s&encode_type=UNICODE&ID=-1",num,hx);
     if(ensure_login(c)<0){snprintf(out,cap,"{\"error\":\"login failed\"}");return -1;}
-    dev_post(c,body,raw,sizeof(raw));snprintf(out,cap,"{\"sent\":true,\"result\":\"success\"}");return 0;
+    dev_post(c,body,raw,DEV_BUF);snprintf(out,cap,"{\"sent\":true,\"result\":\"success\"}");return 0;
 }
 
 /* ---------- 注册 ---------- */
