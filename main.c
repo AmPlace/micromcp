@@ -7,7 +7,7 @@
 
 int main(int argc, char **argv) {
     int stdio = 0, http = 0, port = 8082;
-    const char *host = "192.168.100.1", *pwd = "admin", *bind = "127.0.0.1";
+    const char *host = "192.168.100.1", *pwd = "admin", *bind = "127.0.0.1", *iface = NULL;
     const char *token = NULL;
     int allow_write = 0;
 
@@ -20,6 +20,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--bind") && i+1 < argc) bind = argv[++i];
         else if (!strcmp(argv[i], "--port") && i+1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--token") && i+1 < argc) token = argv[++i];
+        else if (!strcmp(argv[i], "--iface") && i+1 < argc) iface = argv[++i];
     }
     const char *e = getenv("WR800_PASSWORD");
     if (e) pwd = e;
@@ -33,6 +34,7 @@ int main(int argc, char **argv) {
     server.ctx = &ctx;
     server.allow_write = allow_write;
     if (token) snprintf(server.token, sizeof(server.token), "%s", token);
+    if (iface) snprintf(server.iface, sizeof(server.iface), "%s", iface);
     snprintf(server.protocol, sizeof(server.protocol), "2024-11-05");
 
     wr800_init(&ctx, host, pwd, allow_write);

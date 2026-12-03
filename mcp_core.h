@@ -43,6 +43,7 @@ typedef struct {
     int allow_write;
     char token[128];                    /* HTTP Bearer token，空=不鉴权 */
     char protocol[32];                  /* 协商后的协议版本 */
+    char iface[16];                     /* SO_BINDTODEVICE 网卡级隔离，空=不绑 */
 } mcp_server_t;
 
 const char *cap_name(cap_state_t c);

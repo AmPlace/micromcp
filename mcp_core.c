@@ -8,6 +8,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <net/if.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <sys/time.h>
@@ -262,6 +263,13 @@ static int check_bearer(const char *req, const char *expect) {
 void mcp_serve_http(mcp_server_t*s,const char*host,int port){
     int srv=socket(AF_INET,SOCK_STREAM,0),one=1;
     setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+    /* 网卡级隔离：绑定物理接口，IP 属于主机，仅绑 IP 不足以限制其它接口 */
+    if(s->iface[0]){
+        if(setsockopt(srv,SOL_SOCKET,SO_BINDTODEVICE,s->iface,strlen(s->iface)+1)<0){
+            perror("SO_BINDTODEVICE"); close(srv); return;
+        }
+        fprintf(stderr,"micromcp bound to iface %s\n",s->iface);
+    }
     struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons(port);
     inet_pton(AF_INET,host,&sa.sin_addr);
     if(bind(srv,(struct sockaddr*)&sa,sizeof(sa))<0||listen(srv,4)<0){perror("bind/listen");return;}
