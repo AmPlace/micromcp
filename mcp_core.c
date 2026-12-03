@@ -1,0 +1,249 @@
+/* mcp_core.c — 通用 MCP 协议层实现：JSON / JSON-RPC / tool 注册 / 传输 */
+#define _GNU_SOURCE
+#include "mcp_core.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+/* ---------- 缓冲追加 ---------- */
+void mcp_appf(char *b, int *len, int cap, const char *fmt, ...) {
+    va_list ap; int n;
+    if (*len >= cap - 1) return;
+    va_start(ap, fmt); n = vsnprintf(b + *len, cap - *len, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    *len += n; if (*len > cap - 1) *len = cap - 1;
+}
+void mcp_appj(char *b, int *len, int cap, const char *s) {
+    if (*len >= cap - 1) return;
+    b[(*len)++] = '"';
+    for (; *s && *len < cap - 2; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { b[(*len)++] = '\\'; b[(*len)++] = c; }
+        else if (c == '\n') { b[(*len)++] = '\\'; b[(*len)++] = 'n'; }
+        else if (c == '\r') { b[(*len)++] = '\\'; b[(*len)++] = 'r'; }
+        else if (c == '\t') { b[(*len)++] = '\\'; b[(*len)++] = 't'; }
+        else if (c < 0x20) mcp_appf(b, len, cap, "\\u%04x", c);
+        else b[(*len)++] = c;
+    }
+    if (*len < cap - 1) b[(*len)++] = '"';
+}
+
+/* ---------- JSON token ---------- */
+int mcp_jparse(const char *js, jtok *t, int max) {
+    int n = 0, stack[64], sp = 0; const char *p = js;
+    while (*p) {
+        int type = -1, parent = sp ? stack[sp - 1] : -1;
+        if (*p == '{' || *p == '[') {
+            type = (*p == '{') ? JT_OBJ : JT_ARR;
+            if (n >= max) return -1;
+            t[n].type = type; t[n].start = (int)(p - js); t[n].end = -1;
+            t[n].size = 0; t[n].parent = parent;
+            stack[sp++] = n++;
+            if (parent >= 0) t[parent].size++;
+            p++;
+            while (*p==' '||*p=='\t'||*p=='\r'||*p=='\n') p++;
+            if ((*p=='}'&&type==JT_OBJ)||(*p==']'&&type==JT_ARR)) {
+                t[n-1].end=(int)(p-js)+1; sp--; p++;
+            }
+            continue;
+        } else if (*p=='}'||*p==']') {
+            if (sp>0){t[stack[sp-1]].end=(int)(p-js)+1;sp--;} p++; continue;
+        } else if (*p=='"') {
+            if (n>=max) return -1;
+            t[n].start=(int)(++p-js);
+            while(*p&&*p!='"'){if(*p=='\\'&&p[1])p++;p++;}
+            t[n].end=(int)(p-js);t[n].type=JT_STR;t[n].size=0;t[n].parent=parent;n++;
+            if(parent>=0)t[parent].size++;
+            if(*p=='"')p++; continue;
+        } else if (*p==':'||*p==','||*p==' '||*p=='\t'||*p=='\r'||*p=='\n'){p++;continue;}
+        else {
+            if(n>=max)return -1;
+            t[n].start=(int)(p-js);
+            while(*p&&*p!=','&&*p!='}'&&*p!=']'&&*p!=' '&&*p!='\t'&&*p!='\r'&&*p!='\n')p++;
+            t[n].end=(int)(p-js);t[n].type=JT_PRIM;t[n].size=0;t[n].parent=parent;n++;
+            if(parent>=0)t[parent].size++; continue;
+        }
+    }
+    return n;
+}
+int mcp_teq(const char*js,const jtok*t,const char*s){int len=t->end-t->start;return (int)strlen(s)==len&&strncmp(js+t->start,s,len)==0;}
+int mcp_jkey(const char*js,const jtok*t,int n,int obj,const char*key){
+    int i;
+    for(i=0;i<n;i++) if(t[i].parent==obj && t[i].type==JT_STR && mcp_teq(js,&t[i],key))
+        if(i+1<n && t[i+1].parent==obj) return i+1;
+    return -1;
+}
+void mcp_jstr(const char*js,const jtok*t,char*out,int cap){
+    int len=t->end-t->start,i=0,k=0;const char*p=js+t->start;
+    while(i<len&&k<cap-1){
+        if(p[i]=='\\'&&i+1<len){i++;switch(p[i]){case 'n':out[k++]='\n';break;case 'r':out[k++]='\r';break;case 't':out[k++]='\t';break;case 'u':if(i+4<len){i+=4;out[k++]='?';}break;default:out[k++]=p[i];}i++;}
+        else out[k++]=p[i++];
+    }
+    out[k]=0;
+}
+int mcp_jint(const char*js,const jtok*t){char tmp[32];mcp_jstr(js,t,tmp,sizeof(tmp));return atoi(tmp);}
+
+/* 参数解析（设备无关） */
+static int arg_token(const char*args,const char*key,jtok*t,int*nt){
+    *nt=mcp_jparse(args,t,MCP_MAX_TOKENS);
+    if(*nt<=0)return -1;
+    return mcp_jkey(args,t,*nt,0,key);
+}
+int mcp_arg_int(const char*args,const char*key,int def){
+    jtok t[MCP_MAX_TOKENS];int n=0,k;
+    k=arg_token(args,key,t,&n); if(k<0)return def;
+    return mcp_jint(args,&t[k]);
+}
+int mcp_arg_bool(const char*args,const char*key,int def){
+    jtok t[MCP_MAX_TOKENS];int n=0,k=arg_token(args,key,t,&n);char v[16]={0};
+    if(k<0)return def; mcp_jstr(args,&t[k],v,sizeof(v));
+    if(!strcmp(v,"true")||!strcmp(v,"1"))return 1;
+    if(!strcmp(v,"false")||!strcmp(v,"0"))return 0;
+    return def;
+}
+void mcp_arg_str(const char*args,const char*key,char*out,int cap,const char*def){
+    jtok t[MCP_MAX_TOKENS];int n=0,k=arg_token(args,key,t,&n);
+    if(k<0){snprintf(out,cap,"%s",def?def:"");return;}
+    mcp_jstr(args,&t[k],out,cap);
+}
+
+/* ---------- 工具注册 ---------- */
+const char *cap_name(cap_state_t c){
+    return c==CAP_VERIFIED?"verified":c==CAP_UNVERIFIED?"unverified":"unsupported";
+}
+void mcp_register(mcp_server_t*s,const char*name,cap_state_t cap,int ro,int need_write,
+                  const char*schema,int(*call)(void*,const char*,char*,int)){
+    if(s->ntools>=64)return;
+    mcp_tool_t*t=&s->tools[s->ntools++];
+    t->name=name;t->cap=cap;t->read_only=ro;t->need_write_flag=need_write;
+    t->schema=schema?schema:"{\"type\":\"object\",\"properties\":{}}";t->call=call;
+}
+int mcp_find_tool(mcp_server_t*s,const char*name){
+    int i;for(i=0;i<s->ntools;i++)if(!strcmp(s->tools[i].name,name))return i;return -1;
+}
+
+/* ---------- JSON-RPC ---------- */
+static void rpc_ok(int id,const char*result,char*out,int cap){
+    int o=0;mcp_appf(out,&o,cap,"{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":",id);
+    mcp_appf(out,&o,cap,"%s",result&&*result?result:"{}");
+    mcp_appf(out,&o,cap,"}");
+}
+static void wrap_content(char*dst,int cap,const char*payload,int is_err){
+    int o=0;mcp_appf(dst,&o,cap,"{\"content\":[{\"type\":\"text\",\"text\":");
+    mcp_appj(dst,&o,cap,payload);mcp_appf(dst,&o,cap,"}]");
+    if(is_err)mcp_appf(dst,&o,cap,",\"isError\":true");
+    mcp_appf(dst,&o,cap,"}");
+}
+void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
+    jtok t[MCP_MAX_TOKENS];int n=mcp_jparse(req,t,MCP_MAX_TOKENS);
+    int id=0,has_id=0,params=-1;char mname[64]={0};
+    if(n<=0){snprintf(out,cap,"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");return;}
+    {int k=mcp_jkey(req,t,n,0,"id");if(k>=0){id=mcp_jint(req,&t[k]);has_id=1;}}
+    {int k=mcp_jkey(req,t,n,0,"method");if(k>=0)mcp_jstr(req,&t[k],mname,sizeof(mname));}
+    {int k=mcp_jkey(req,t,n,0,"params");if(k>=0)params=k;}
+    /* MCP 规范：notification（无 id）不产生响应 */
+    if(!has_id){out[0]=0;return;}
+
+    if(!strcmp(mname,"initialize")){
+        char r[MCP_BUF];int o=0;
+        /* 版本协商：客户端请求的版本若受支持则回显 */
+        char ver[32]="2024-11-05";
+        if(params>=0){int k=mcp_jkey(req,t,n,params,"protocolVersion");
+            if(k>=0){char pv[32]={0};mcp_jstr(req,&t[k],pv,sizeof(pv));
+                if(!strcmp(pv,"2025-06-18")||!strcmp(pv,"2025-03-26")||!strcmp(pv,"2024-11-05")||!strcmp(pv,"2024-10-07"))
+                    snprintf(ver,sizeof(ver),"%s",pv);}}
+        snprintf(s->protocol,sizeof(s->protocol),"%s",ver);
+        mcp_appf(r,&o,sizeof(r),"{\"protocolVersion\":\"%s\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"micromcp\",\"version\":\"0.2.0\"},\"instructions\":\"WR800 read-only node; call wr800_capabilities first.\"}",ver);
+        rpc_ok(id,r,out,cap);return;
+    }
+    if(!strcmp(mname,"ping")){rpc_ok(id,NULL,out,cap);return;}
+    if(!strcmp(mname,"tools/list")){
+        char r[MCP_BUF];int o=0;mcp_appf(r,&o,sizeof(r),"{\"tools\":[");
+        for(int i=0;i<s->ntools;i++){
+            mcp_tool_t*tl=&s->tools[i];
+            if(i)mcp_appf(r,&o,sizeof(r),",");
+            mcp_appf(r,&o,sizeof(r),"{\"name\":");mcp_appj(r,&o,sizeof(r),tl->name);
+            mcp_appf(r,&o,sizeof(r),",\"description\":");
+            {char d[200];snprintf(d,sizeof(d),"[%s] WR800 %s",cap_name(tl->cap),tl->name);mcp_appj(r,&o,sizeof(r),d);}
+            mcp_appf(r,&o,sizeof(r),",\"inputSchema\":");mcp_appf(r,&o,sizeof(r),"%s",tl->schema);
+            mcp_appf(r,&o,sizeof(r),",\"annotations\":{\"readOnlyHint\":%d,\"destructiveHint\":false}}",tl->read_only);
+        }
+        mcp_appf(r,&o,sizeof(r),"]}");rpc_ok(id,r,out,cap);return;
+    }
+    if(!strcmp(mname,"tools/call")){
+        char name[64]={0};char args[MCP_BUF]={0};
+        if(params>=0){
+            int k=mcp_jkey(req,t,n,params,"name");if(k>=0)mcp_jstr(req,&t[k],name,sizeof(name));
+            k=mcp_jkey(req,t,n,params,"arguments");
+            if(k>=0){ /* 把 arguments 对象原文拷出 */
+                int st=t[k].start,en=t[k].end;if(en-st<(int)sizeof(args)){memcpy(args,req+st,en-st);args[en-st]=0;}}
+        }
+        int ti=mcp_find_tool(s,name);
+        if(ti<0){char r[160];snprintf(r,sizeof(r),"{\"content\":[{\"type\":\"text\",\"text\":\"unknown tool\"}],\"isError\":true}");rpc_ok(id,r,out,cap);return;}
+        mcp_tool_t*tl=&s->tools[ti];
+        if(tl->need_write_flag&&!s->allow_write){
+            char r[256];snprintf(r,sizeof(r),"{\"content\":[{\"type\":\"text\",\"text\":\"write tool disabled: start with --allow-write\"}],\"isError\":true}");rpc_ok(id,r,out,cap);return;}
+        char payload[MCP_BUF]={0};int err=tl->call(s->ctx,args,payload,sizeof(payload));
+        char r[MCP_BUF+256];
+        if(err){snprintf(r,sizeof(r),"%s",payload);}
+        else{
+            /* 在结果对象末尾 } 前插入 _capability 标记 */
+            int e=(int)strlen(payload);while(e>0&&(payload[e-1]==' '||payload[e-1]=='\n'))e--;
+            if(e>0&&payload[0]=='{'&&payload[e-1]=='}'){
+                snprintf(r,sizeof(r),"%.*s,\"_capability\":\"%s\"}",e-1,payload,cap_name(tl->cap));
+            } else snprintf(r,sizeof(r),"%s",payload);
+        }
+        char wrapped[MCP_BUF+512];wrap_content(wrapped,sizeof(wrapped),r,err);
+        rpc_ok(id,wrapped,out,cap);return;
+    }
+    if(!strcmp(mname,"resources/list")||!strcmp(mname,"prompts/list")){
+        rpc_ok(id,"{\"resources\":[],\"prompts\":[]}",out,cap);return;
+    }
+    snprintf(out,cap,"{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",id);
+}
+
+/* ---------- 传输 ---------- */
+void mcp_serve_stdio(mcp_server_t*s){
+    char line[MCP_BUF];
+    while(fgets(line,sizeof(line),stdin)){
+        char out[MCP_BUF+256];out[0]=0;mcp_handle(s,line,out,sizeof(out));
+        if(out[0]){printf("%s\n",out);fflush(stdout);}
+    }
+}
+void mcp_serve_http(mcp_server_t*s,const char*host,int port){
+    int srv=socket(AF_INET,SOCK_STREAM,0),one=1;
+    setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+    struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons(port);
+    inet_pton(AF_INET,host,&sa.sin_addr);
+    if(bind(srv,(struct sockaddr*)&sa,sizeof(sa))<0||listen(srv,4)<0){perror("bind/listen");return;}
+    fprintf(stderr,"micromcp HTTP on %s:%d/mcp\n",host,port);
+    while(1){
+        int c=accept(srv,NULL,NULL);if(c<0)continue;
+        char req[MCP_BUF];int total=0,n;
+        while(total<MCP_BUF-1&&(n=read(c,req+total,MCP_BUF-1-total))>0){
+            total+=n;
+            char*p=strstr(req,"\r\n\r\n");
+            if(p){char*cl=strstr(req,"Content-Length: ");if(cl){int want=atoi(cl+16);if(total-((int)(p+4-req))>=want)break;}else break;}
+        }
+        req[total]=0;
+        char*body=strstr(req,"\r\n\r\n");body=body?body+4:"";
+        int auth=!s->token[0]||strstr(req,s->token)?1:0;
+        char out[MCP_BUF+512];
+        if(strncmp(req,"GET ",4)==0){
+            if(auth)snprintf(out,sizeof(out),"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"ok\":true,\"srv\":\"mm\"}");
+            else snprintf(out,sizeof(out),"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        }else if(!auth){
+            snprintf(out,sizeof(out),"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        }else{
+            char res[MCP_BUF];mcp_handle(s,body,res,sizeof(res));
+            snprintf(out,sizeof(out),"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",(int)strlen(res),res);
+        }
+        write(c,out,strlen(out));close(c);
+    }
+}

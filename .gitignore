@@ -1,0 +1,9 @@
+micromcp_native
+out/
+*.o
+*.a
+__pycache__/
+*.pyc
+toolchain/
+*.log
+.DS_Store
