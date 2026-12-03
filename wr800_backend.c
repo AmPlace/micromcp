@@ -23,11 +23,12 @@ static const char *B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 static void b64enc(const unsigned char *in, int len, char *out) {
     int i = 0, o = 0;
     while (i < len) {
-        unsigned a = in[i++], b = i < len ? in[i++] : 0, c = i < len ? in[i++] : 0;
+        int have_b = (i+1 < len), have_c = (i+2 < len);
+        unsigned a = in[i++], b = have_b ? in[i++] : 0, c = have_c ? in[i++] : 0;
         out[o++] = B64[a >> 2];
         out[o++] = B64[((a & 3) << 4) | (b >> 4)];
-        out[o++] = (i - 1 < len) ? B64[((b & 15) << 2) | (c >> 6)] : '=';
-        out[o++] = (i < len) ? B64[c & 63] : '=';
+        out[o++] = have_b ? B64[((b & 15) << 2) | (c >> 6)] : '=';
+        out[o++] = have_c ? B64[c & 63] : '=';
     }
     out[o] = 0;
 }
@@ -196,13 +197,15 @@ void wr800_init(wr800_ctx_t*c,const char*host,const char*password,int allow_writ
     if(!c->port)c->port=80;
     strncpy(c->password,password?password:"admin",sizeof(c->password)-1);
     c->allow_write=allow_write;
-    int fd=open("/dev/urandom",O_RDONLY);if(fd>=0){read(fd,c->secret,32);close(fd);}else srand((unsigned)time(NULL));
+    int fd=open("/dev/urandom",O_RDONLY);int got=0;
+    if(fd>=0){ while(got<32){ ssize_t r=read(fd,c->secret+got,32-got); if(r<=0)break; got+=(int)r; } close(fd); }
+    if(got!=32){ memset(c->secret,0,32); srand((unsigned)time(NULL)); }
 }
 
 /* ---------- 字段序列化辅助 ---------- */
 static void put_val(char*out,int*o,int cap,const char*js,const jtok*t,int k){
     if(t[k].type==JT_STR){char *v=g_va;mcp_jstr(js,&t[k],v,sizeof(g_va));mcp_appj(out,o,cap,v);}
-    else{int kn=t[k].end-t[k].start;if(*o+kn<cap){memcpy(out+*o,js+t[k].start,kn);*o+=kn;}else mcp_appf(out,o,cap,"\"\"");}
+    else{int kn=t[k].end-t[k].start;if(kn>=0 && *o+kn<cap){memcpy(out+*o,js+t[k].start,kn);*o+=kn;}else mcp_appf(out,o,cap,"\"\"");}
 }
 static void put_fields(char*out,int cap,const char*js){
     jtok *t=g_t;int n=mcp_jparse(js,t,MCP_MAX_TOKENS),o=0,first=1;
@@ -222,12 +225,14 @@ static int t_capabilities(void*ctx,const char*args,char*out,int cap){
     (void)ctx;(void)args;int o=0;
     static const char*names[]={"wr800_capabilities","wr800_device_info","wr800_status","wr800_network",
         "wr800_signal_detail","wr800_sms_list","wr800_sms_capacity","wr800_sms_unread","wr800_traffic",
-        "wr800_sim_slot","wr800_network_scan","wr800_net_quality","wr800_sms_send_preview","wr800_sms_send"};
+        "wr800_sim_slot","wr800_network_scan","wr800_net_quality","wr800_sms_send_preview","wr800_sms_send",
+        "uplink_status","uplink_capabilities","wifi_scan","wifi_status","wifi_profiles","uplink_mode_get","uplink_mode_set"};
     static const cap_state_t caps[]={CAP_VERIFIED,CAP_VERIFIED,CAP_VERIFIED,CAP_VERIFIED,
         CAP_UNVERIFIED,CAP_VERIFIED,CAP_VERIFIED,CAP_UNVERIFIED,CAP_UNVERIFIED,
-        CAP_UNVERIFIED,CAP_VERIFIED,CAP_VERIFIED,CAP_VERIFIED,CAP_VERIFIED};
+        CAP_UNVERIFIED,CAP_VERIFIED,CAP_VERIFIED,CAP_VERIFIED,CAP_VERIFIED,
+        CAP_UNVERIFIED,CAP_UNVERIFIED,CAP_UNVERIFIED,CAP_UNVERIFIED,CAP_UNVERIFIED,CAP_UNVERIFIED,CAP_UNVERIFIED};
     mcp_appf(out,&o,cap,"{\"tools\":[");
-    for(int i=0;i<14;i++){
+    for(int i=0;i<21;i++){
         if(i)mcp_appf(out,&o,cap,",");
         mcp_appf(out,&o,cap,"{\"name\":");mcp_appj(out,&o,cap,names[i]);
         mcp_appf(out,&o,cap,",\"capability\":");mcp_appj(out,&o,cap,cap_name(caps[i]));
@@ -374,7 +379,11 @@ static int t_send(void*ctx,const char*args,char*out,int cap){
     if(!num[0]||!msg[0]||!tok[0]){snprintf(out,cap,"{\"error\":\"missing fields\"}");return -1;}
     char b64[256],hex[65],calc[65];unsigned char mac[32];const char*dot=strchr(tok,'.');
     if(!dot){snprintf(out,cap,"{\"error\":\"invalid token\"}");return -1;}
-    strncpy(b64,tok,dot-tok);b64[dot-tok]=0;snprintf(hex,sizeof(hex),"%s",dot+1);
+    size_t d=(size_t)(dot-tok);
+    if(d>=sizeof(b64) || strlen(dot+1)>=sizeof(hex)){
+        snprintf(out,cap,"{\"error\":\"invalid token\"}");return -1;
+    }
+    memcpy(b64,tok,d);b64[d]=0;snprintf(hex,sizeof(hex),"%s",dot+1);
     hmac(c->secret,32,(const unsigned char*)b64,(int)strlen(b64),mac);
     for(int i=0;i<32;i++)sprintf(calc+i*2,"%02x",mac[i]);
     if(strcmp(calc,hex)){snprintf(out,cap,"{\"error\":\"invalid token\"}");return -1;}

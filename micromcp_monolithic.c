@@ -1,3 +1,7 @@
+/* DEPRECATED — 历史单文件实现，保留溯源价值，不参与正式构建。
+ * 当前实现见 mcp_core.c + wr800_backend.c + main.c（模块化）。
+ * 本文件含已修复的历史缺陷，勿用于部署。
+ */
 /*
  * MicroMCP - WR800 本机独立运行的微型 MCP Server（原生 C，零第三方依赖）
  *

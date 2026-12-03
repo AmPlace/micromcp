@@ -20,10 +20,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--bind") && i+1 < argc) bind = argv[++i];
         else if (!strcmp(argv[i], "--port") && i+1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--token") && i+1 < argc) token = argv[++i];
+        else if (!strcmp(argv[i], "--token-file") && i+1 < argc) {
+            const char *tf = argv[++i]; FILE *f=fopen(tf,"r");
+            if(f){ static char tbuf[256]; size_t n=fread(tbuf,1,sizeof(tbuf)-1,f); fclose(f);
+                while(n&&(tbuf[n-1]=='\n'||tbuf[n-1]=='\r'))n--; tbuf[n]=0; token=tbuf; }
+        }
         else if (!strcmp(argv[i], "--iface") && i+1 < argc) iface = argv[++i];
     }
     const char *e = getenv("WR800_PASSWORD");
     if (e) pwd = e;
+    const char *te = getenv("WR800_TOKEN");
+    if (te && !token) token = te;
     if (!http && !stdio) stdio = 1;
 
     static mcp_tool_t tools[64];

@@ -49,8 +49,10 @@ void mcp_appj(char *b, int *len, int cap, const char *s) {
 }
 
 /* ---------- JSON token ---------- */
+static int g_parse_stack[MCP_MAX_TOKENS];  /* 解析栈移入 bss，避免栈溢出（设备栈仅128KB） */
 int mcp_jparse(const char *js, jtok *t, int max) {
-    int n = 0, stack[64], sp = 0; const char *p = js;
+    if (max > MCP_MAX_TOKENS) return -1;
+    int n = 0, *stack = g_parse_stack, sp = 0; const char *p = js;
     while (*p) {
         int type = -1, parent = sp ? stack[sp - 1] : -1;
         if (*p == '{' || *p == '[') {
@@ -58,6 +60,7 @@ int mcp_jparse(const char *js, jtok *t, int max) {
             if (n >= max) return -1;
             t[n].type = type; t[n].start = (int)(p - js); t[n].end = -1;
             t[n].size = 0; t[n].parent = parent;
+            if (sp >= max) return -1;
             stack[sp++] = n++;
             if (parent >= 0) t[parent].size++;
             p++;
@@ -86,7 +89,7 @@ int mcp_jparse(const char *js, jtok *t, int max) {
     }
     return n;
 }
-int mcp_teq(const char*js,const jtok*t,const char*s){int len=t->end-t->start;return (int)strlen(s)==len&&strncmp(js+t->start,s,len)==0;}
+int mcp_teq(const char*js,const jtok*t,const char*s){int len=t->end-t->start;if(len<0)return 0;return (int)strlen(s)==len&&strncmp(js+t->start,s,len)==0;}
 int mcp_jkey(const char*js,const jtok*t,int n,int obj,const char*key){
     int i;
     for(i=0;i<n;i++) if(t[i].parent==obj && t[i].type==JT_STR && mcp_teq(js,&t[i],key))
@@ -95,6 +98,7 @@ int mcp_jkey(const char*js,const jtok*t,int n,int obj,const char*key){
 }
 void mcp_jstr(const char*js,const jtok*t,char*out,int cap){
     int len=t->end-t->start,i=0,k=0;const char*p=js+t->start;
+    if(len<0){out[0]=0;return;}
     while(i<len&&k<cap-1){
         if(p[i]=='\\'&&i+1<len){i++;switch(p[i]){case 'n':out[k++]='\n';break;case 'r':out[k++]='\r';break;case 't':out[k++]='\t';break;case 'u':if(i+4<len){i+=4;out[k++]='?';}break;default:out[k++]=p[i];}i++;}
         else out[k++]=p[i++];
@@ -196,7 +200,7 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
             int k=mcp_jkey(req,t,n,params,"name");if(k>=0)mcp_jstr(req,&t[k],name,sizeof(name));
             k=mcp_jkey(req,t,n,params,"arguments");
             if(k>=0){ /* 把 arguments 对象原文拷出 */
-                int st=t[k].start,en=t[k].end;if(en-st<(int)MCP_BUF){memcpy(args,req+st,en-st);args[en-st]=0;}}
+                int st=t[k].start,en=t[k].end;if(en>=st && en-st<(int)MCP_BUF){memcpy(args,req+st,en-st);args[en-st]=0;}else args[0]=0;}
         }
         int ti=mcp_find_tool(s,name);
         if(ti<0){char r[160];snprintf(r,sizeof(r),"{\"content\":[{\"type\":\"text\",\"text\":\"unknown tool\"}],\"isError\":true}");rpc_ok(id,r,out,cap);return;}
@@ -272,7 +276,7 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
     }
     struct sockaddr_in sa;memset(&sa,0,sizeof(sa));sa.sin_family=AF_INET;sa.sin_port=htons(port);
     inet_pton(AF_INET,host,&sa.sin_addr);
-    if(bind(srv,(struct sockaddr*)&sa,sizeof(sa))<0||listen(srv,4)<0){perror("bind/listen");return;}
+    if(bind(srv,(struct sockaddr*)&sa,sizeof(sa))<0||listen(srv,4)<0){perror("bind/listen");close(srv);return;}
     fprintf(stderr,"micromcp HTTP on %s:%d/mcp\n",host,port);
     while(1){
         int c=accept(srv,NULL,NULL);if(c<0)continue;
@@ -288,13 +292,15 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
             if(p){char*cl=strstr(req,"Content-Length: ");
                 if(cl){int want=atoi(cl+16);
                     if(want<0||want>MCP_BUF) { break; } /* 异常长度：停止读取，后面按短请求处理 */
-                    int hlen=(int)(p+4-req); if(p[-1]=='\n'&&p[-2]!='\r')hlen=(int)(p+2-req);
+                    int hlen=(int)(p+4-req); if(p>=req+2 && p[-1]=='\n'&&p[-2]!='\r')hlen=(int)(p+2-req);
                     if(total-hlen>=want)break;
                 }else break;}
         }
         if(total<=0){close(c);continue;}
         req[total]=0;
-        char*body=strstr(req,"\r\n\r\n");body=body?body+4:"";
+        char*body=strstr(req,"\r\n\r\n");
+        if(body) body+=4;
+        else { char*q=strstr(req,"\n\n"); body=q?q+2:""; }   /* LFLF 兼容 (P2-3) */
         int auth=check_bearer(req, s->token);
         char *out=g_out;
         if(strncmp(req,"GET ",4)==0){
@@ -310,6 +316,8 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
             char *res=g_res;mcp_handle(s,body,res,MCP_BUF);
             snprintf(out,MCP_BUF+512,"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",(int)strlen(res),res);
         }
-        write(c,out,strlen(out));close(c);
+        size_t wr=0,total_w=strlen(out);
+        while(wr<total_w){ ssize_t w=write(c,out+wr,total_w-wr); if(w<=0)break; wr+=(size_t)w; }
+        close(c);
     }
 }

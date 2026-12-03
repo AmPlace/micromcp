@@ -14,7 +14,8 @@ mkdir -p "$HERE/out"
 echo "[1/3] 交叉编译静态二进制..."
 "$TC" -std=c11 -Os -mcpu=cortex-a53 -mtune=cortex-a53 \
       -mfloat-abi=soft -mthumb -static -fno-pie -fno-stack-protector \
-      "$HERE/micromcp.c" -o "$HERE/out/micromcp-arm-static"
+      "$HERE/mcp_core.c" "$HERE/wr800_backend.c" "$HERE/main.c" \
+      -o "$HERE/out/micromcp-arm-static"
 
 echo "[2/3] strip..."
 "$STRIP" --strip-all "$HERE/out/micromcp-arm-static" -o "$HERE/out/micromcp-arm-stripped"
