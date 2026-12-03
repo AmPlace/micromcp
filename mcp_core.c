@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <sys/time.h>
 
 /* ---------- 全局工作缓冲（bss，不占栈：设备栈仅 128KB） ---------- */
 static jtok g_arg_tokens[MCP_MAX_TOKENS];
@@ -267,22 +268,34 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
     fprintf(stderr,"micromcp HTTP on %s:%d/mcp\n",host,port);
     while(1){
         int c=accept(srv,NULL,NULL);if(c<0)continue;
+        /* 加固：连接收发超时，异常/半开连接不会永久阻塞单线程服务 */
+        struct timeval tv; tv.tv_sec=5; tv.tv_usec=0;
+        setsockopt(c,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+        setsockopt(c,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
         char *req=g_req;int total=0,n;
         while(total<MCP_BUF-1&&(n=read(c,req+total,MCP_BUF-1-total))>0){
             total+=n;
             char*p=strstr(req,"\r\n\r\n");
-            if(p){char*cl=strstr(req,"Content-Length: ");if(cl){int want=atoi(cl+16);if(total-((int)(p+4-req))>=want)break;}else break;}
+            if(!p) p=strstr(req,"\n\n");   /* 兼容真机 LFLF 分隔 */
+            if(p){char*cl=strstr(req,"Content-Length: ");
+                if(cl){int want=atoi(cl+16);
+                    if(want<0||want>MCP_BUF) { break; } /* 异常长度：停止读取，后面按短请求处理 */
+                    int hlen=(int)(p+4-req); if(p[-1]=='\n'&&p[-2]!='\r')hlen=(int)(p+2-req);
+                    if(total-hlen>=want)break;
+                }else break;}
         }
+        if(total<=0){close(c);continue;}
         req[total]=0;
         char*body=strstr(req,"\r\n\r\n");body=body?body+4:"";
         int auth=check_bearer(req, s->token);
         char *out=g_out;
         if(strncmp(req,"GET ",4)==0){
-            if(auth){
+            int is_health = (strstr(req,"GET /health ")!=NULL || strstr(req,"GET /health HTTP")!=NULL);
+            if(!auth) snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            else if(is_health){
                 const char *hb = "{\"ok\":true,\"srv\":\"mm\"}";
                 snprintf(out,MCP_BUF+512,"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",(int)strlen(hb),hb);
-            }
-            else snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            } else snprintf(out,MCP_BUF+512,"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         }else if(!auth){
             snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         }else{

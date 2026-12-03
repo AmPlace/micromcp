@@ -29,7 +29,7 @@ def free_port():
 
 def raw_request(port, method, path, headers=None, body=None):
     """用原始 socket 观察完整 HTTP 响应（含 Content-Length 头）。"""
-    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s = socket.create_connection(("127.0.0.1", port), timeout=15)
     h = ["{} {} HTTP/1.0".format(method, path), "Host: 127.0.0.1"]
     for k, v in (headers or {}).items():
         h.append("{}: {}".format(k, v))
@@ -45,6 +45,39 @@ def raw_request(port, method, path, headers=None, body=None):
     s.close()
     head, _, resp_body = data.partition(b"\r\n\r\n")
     return head.decode("utf-8", "replace"), resp_body
+
+
+def test_slow_connection_does_not_block():
+    """加固验证：半开连接不应阻塞后续正常请求（单线程服务的看门狗风险）。"""
+    import socket, subprocess
+    # 起一个独立服务
+    mp = free_port(); hp = free_port()
+    mock = subprocess.Popen([sys.executable, MOCK, "--port", str(mp)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.5)
+    srv = subprocess.Popen([BIN, "--http", "--host", "127.0.0.1:{}".format(mp),
+                            "--port", str(hp), "--bind", "127.0.0.1",
+                            "--password", "admin", "--token", TOKEN],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.5)
+    ok = False
+    try:
+        # 半开连接：发一半 header，不结束
+        s = socket.create_connection(("127.0.0.1", hp), timeout=3)
+        s.sendall(b"POST /mcp HTTP/1.0\r\nContent-Type: application/json\r\n")
+        # 半开连接占用；5 秒接收超时后服务应恢复，等待 6 秒再请求
+        head, body = raw_request(hp, "POST", "/mcp",
+                                 {"Authorization": "Bearer " + TOKEN,
+                                  "Content-Type": "application/json"},
+                                 '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}')
+        ok = "200 OK" in head
+        s.close()
+    finally:
+        srv.terminate(); srv.wait(); mock.terminate(); mock.wait()
+    check("half-open connection does not block service", ok)
+
+
+# 在 main 结束前追加调用（若已运行 main 则跳过）
 
 
 def main():
@@ -106,6 +139,7 @@ def main():
                                  {"authorization": "bearer " + TOKEN,
                                   "Content-Type": "application/json"}, init)
         check("case-insensitive bearer -> 200", "200 OK" in head, head[:80])
+        test_slow_connection_does_not_block()
     finally:
         srv.terminate(); srv.wait(); mock.terminate(); mock.wait()
 
