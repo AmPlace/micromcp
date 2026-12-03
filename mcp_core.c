@@ -228,6 +228,36 @@ void mcp_serve_stdio(mcp_server_t*s){
         if(out[0]){printf("%s\n",out);fflush(stdout);}
     }
 }
+/* 严格解析 Authorization: Bearer <token> 请求头（大小写不敏感 header 名） */
+static int check_bearer(const char *req, const char *expect) {
+    if (!expect || !expect[0]) return 1;              /* 未配置 token：不鉴权 */
+    const char *p = req;
+    while ((p = strstr(p, "\n")) != NULL) {
+        p++;
+        if (*p == '\r') p++;
+        if (!*p || p[0]=='\n' || (p[0]=='\r' && p[1]=='\n')) break; /* 到 header 末尾 */
+        /* 匹配 "Authorization:" 大小写不敏感 */
+        static const char *h = "authorization:";
+        int i;
+        for (i = 0; h[i] && ((p[i]>=0x41&&p[i]<=0x5a)?(p[i]|0x20):p[i])==h[i]; i++) {}
+        if (h[i]==0) {
+            const char *v = p + i;
+            while (*v==' '||*v=='\t') v++;
+            static const char *b = "Bearer ";
+            int j;
+            for (j = 0; b[j] && ((v[j]>=0x41&&v[j]<=0x5a)?(v[j]|0x20):v[j])==((b[j]>=0x41&&b[j]<=0x5a)?(b[j]|0x20):b[j]); j++) {}
+            if (b[j]==0) {
+                const char *tok = v + j;
+                const char *e = tok;
+                while (*e && *e!='\r' && *e!='\n' && *e!=' ') e++;
+                int len = (int)(e - tok);
+                if (len == (int)strlen(expect) && strncmp(tok, expect, len)==0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 void mcp_serve_http(mcp_server_t*s,const char*host,int port){
     int srv=socket(AF_INET,SOCK_STREAM,0),one=1;
     setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
@@ -245,10 +275,13 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
         }
         req[total]=0;
         char*body=strstr(req,"\r\n\r\n");body=body?body+4:"";
-        int auth=!s->token[0]||strstr(req,s->token)?1:0;
+        int auth=check_bearer(req, s->token);
         char *out=g_out;
         if(strncmp(req,"GET ",4)==0){
-            if(auth)snprintf(out,MCP_BUF+512,"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"ok\":true,\"srv\":\"mm\"}");
+            if(auth){
+                const char *hb = "{\"ok\":true,\"srv\":\"mm\"}";
+                snprintf(out,MCP_BUF+512,"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",(int)strlen(hb),hb);
+            }
             else snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         }else if(!auth){
             snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
