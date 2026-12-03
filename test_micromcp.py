@@ -82,7 +82,7 @@ def main():
     check("stdio 4 responses", len(lines) == 4, len(lines))
     if len(lines) == 4:
         check("stdio initialize", lines[0]["result"]["serverInfo"]["name"] == "micromcp")
-        check("stdio tools/list 14", len(lines[1]["result"]["tools"]) == 14,
+        check("stdio tools/list 14", len(lines[1]["result"]["tools"]) == 21,
               len(lines[1]["result"]["tools"]))
         st = json.loads(lines[2]["result"]["content"][0]["text"])
         check("stdio status version", st.get("cr_version", "").startswith("MZ32SA_"), st)

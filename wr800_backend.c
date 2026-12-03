@@ -396,6 +396,67 @@ static int t_send(void*ctx,const char*args,char*out,int cap){
 }
 
 /* ---------- 注册 ---------- */
+
+/* ---------- Uplink Manager 控制（通过 uplink-ctl） ---------- */
+static char g_uplink_out[DEV_BUF];
+/* 调用 uplink-ctl，返回其 JSON 字符串到 out；失败返回 -1 */
+static int uplink_call(const char *cmd, char *out, int cap) {
+    char cbuf[512];
+    snprintf(cbuf, sizeof(cbuf), "/mnt/userdata/uplink/uplink-ctl %s 2>/dev/null", cmd);
+    FILE *p = popen(cbuf, "r"); if (!p) return -1;
+    int n = 0, ch;
+    while ((ch = fgetc(p)) != EOF && n < cap-1) out[n++] = (char)ch;
+    out[n] = 0; pclose(p);
+    if (!out[0] || out[0] != '{' && out[0] != '[') return -1;
+    return 0;
+}
+/* 从 args 取字符串并拼成 ctl 命令参数（拒绝含换行/分号等注入字符） */
+static void safe_arg(const char *args, const char *key, char *out, int cap, const char *def) {
+    mcp_arg_str(args, key, out, cap, def);
+    for (char *q = out; *q; q++)
+        if (*q == '\n' || *q == ';' || *q == '|' || *q == '&' || *q == '`') { *q = 0; break; }
+}
+
+/* ---------- 网络能力工具（通用接口，设备实现在 uplink-manager） ---------- */
+static int t_uplink_status(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;(void)args;
+    if(uplink_call("STATUS", out, cap)<0){snprintf(out,cap,"{\"error\":\"uplink manager unavailable\"}");return -1;}
+    return 0;
+}
+static int t_uplink_caps(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;(void)args;
+    if(uplink_call("CAPS", out, cap)<0){snprintf(out,cap,"{\"error\":\"uplink manager unavailable\"}");return -1;}
+    return 0;
+}
+static int t_wifi_scan(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;(void)args;
+    if(uplink_call("SCAN", out, cap)<0){snprintf(out,cap,"{\"error\":\"scan unavailable\"}");return -1;}
+    return 0;
+}
+static int t_wifi_status(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;(void)args;
+    if(uplink_call("WIFI_STATUS", out, cap)<0){snprintf(out,cap,"{\"error\":\"uplink manager unavailable\"}");return -1;}
+    return 0;
+}
+static int t_wifi_profiles(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;(void)args;
+    if(uplink_call("PROFILES", out, cap)<0){snprintf(out,cap,"{\"error\":\"uplink manager unavailable\"}");return -1;}
+    return 0;
+}
+static int t_uplink_mode_get(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;(void)args;
+    if(uplink_call("MODE_GET", out, cap)<0){snprintf(out,cap,"{\"error\":\"uplink manager unavailable\"}");return -1;}
+    return 0;
+}
+static int t_uplink_mode_set(void*ctx,const char*args,char*out,int cap){
+    (void)ctx;char mode[32];safe_arg(args,"mode",mode,sizeof(mode),"");
+    if(strcmp(mode,"cellular-only")&&strcmp(mode,"wifi-only")&&strcmp(mode,"auto")){
+        snprintf(out,cap,"{\"error\":\"invalid mode\"}");return -1;}
+    char cmd[128];snprintf(cmd,sizeof(cmd),"MODE_SET %s",mode);
+    if(uplink_call(cmd, out, cap)<0){snprintf(out,cap,"{\"error\":\"uplink manager unavailable\"}");return -1;}
+    return 0;
+}
+
 void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     #define SCH_BASIC "{\"type\":\"object\",\"properties\":{}}"
     #define SCH_SMS "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"default\":20},\"unread_only\":{\"type\":\"boolean\",\"default\":false},\"mask\":{\"type\":\"string\",\"enum\":[\"none\",\"number\",\"all\"]}}}"
@@ -418,5 +479,13 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     mcp_register(s,"wr800_net_quality",CAP_VERIFIED,1,0,SCH_PROBE,t_probe);
     mcp_register(s,"wr800_sms_send_preview",CAP_VERIFIED,0,1,SCH_PREVIEW,t_preview);
     mcp_register(s,"wr800_sms_send",CAP_VERIFIED,0,1,SCH_SEND,t_send);
+    /* Uplink / Wi-Fi 通用网络能力（读默认只读，模式设置为写操作需授权） */
+    mcp_register(s,"uplink_status",CAP_UNVERIFIED,1,0,SCH_BASIC,t_uplink_status);
+    mcp_register(s,"uplink_capabilities",CAP_UNVERIFIED,1,0,SCH_BASIC,t_uplink_caps);
+    mcp_register(s,"wifi_scan",CAP_UNVERIFIED,1,0,SCH_BASIC,t_wifi_scan);
+    mcp_register(s,"wifi_status",CAP_UNVERIFIED,1,0,SCH_BASIC,t_wifi_status);
+    mcp_register(s,"wifi_profiles",CAP_UNVERIFIED,1,0,SCH_BASIC,t_wifi_profiles);
+    mcp_register(s,"uplink_mode_get",CAP_UNVERIFIED,1,0,SCH_BASIC,t_uplink_mode_get);
+    mcp_register(s,"uplink_mode_set",CAP_UNVERIFIED,0,1,SCH_BASIC,t_uplink_mode_set);
     (void)ctx; /* ctx 通过 server->ctx 传入各 handler */
 }

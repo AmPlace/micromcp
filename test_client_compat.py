@@ -73,14 +73,14 @@ def main():
         # 3. tools/list 严格结构
         tl = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = tl["result"]["tools"]
-        check("tools count", len(tools) == 14, len(tools))
+        check("tools count", len(tools) == 21, len(tools))
         structural = all(
             set(["name", "description", "inputSchema", "annotations"]).issubset(t.keys())
             and t["inputSchema"].get("type") == "object"
             and "readOnlyHint" in t["annotations"]
             for t in tools)
         check("tools structure", structural, tools[0] if tools else None)
-        check("tool names unique", len(set(t["name"] for t in tools)) == 14)
+        check("tool names unique", len(set(t["name"] for t in tools)) == 21)
         # 参数规格：sms_list 应有 limit/unread_only/mask
         sms_tool = next((t for t in tools if t["name"] == "wr800_sms_list"), None)
         props = sms_tool["inputSchema"].get("properties", {}) if sms_tool else {}
