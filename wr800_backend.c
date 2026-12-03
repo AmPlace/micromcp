@@ -201,7 +201,7 @@ void wr800_init(wr800_ctx_t*c,const char*host,const char*password,int allow_writ
 
 /* ---------- 字段序列化辅助 ---------- */
 static void put_val(char*out,int*o,int cap,const char*js,const jtok*t,int k){
-    if(t[k].type==JT_STR){char *v=g_va;mcp_jstr(js,&t[k],v,DEV_BUF);mcp_appj(out,o,cap,v);}
+    if(t[k].type==JT_STR){char *v=g_va;mcp_jstr(js,&t[k],v,sizeof(g_va));mcp_appj(out,o,cap,v);}
     else{int kn=t[k].end-t[k].start;if(*o+kn<cap){memcpy(out+*o,js+t[k].start,kn);*o+=kn;}else mcp_appf(out,o,cap,"\"\"");}
 }
 static void put_fields(char*out,int cap,const char*js){
@@ -353,7 +353,7 @@ static int t_probe(void*ctx,const char*args,char*out,int cap){
     return 0;
 }
 static int t_preview(void*ctx,const char*args,char*out,int cap){
-    wr800_ctx_t*c=ctx;char num[64],msg[256],payload[512],b64[256],hex[65],token[400];unsigned char mac[32];
+    wr800_ctx_t*c=ctx;char num[64],msg[256],payload[768],b64[1100],hex[65],token[1200];unsigned char mac[32];
     mcp_arg_str(args,"number",num,sizeof(num),"");mcp_arg_str(args,"message",msg,sizeof(msg),"");
     if(!num[0]||!msg[0]){snprintf(out,cap,"{\"error\":\"number and message required\"}");return -1;}
     long exp=(long)time(NULL)+120;char nonce[32];snprintf(nonce,sizeof(nonce),"%08lx",(unsigned long)rand());
