@@ -130,12 +130,13 @@ def main():
             if name in object_tools:
                 check("call {} structuredContent".format(name),
                       isinstance(result.get("structuredContent"), dict), r)
-        # 数组型工具：text 应解析为 list，且不带 structuredContent
+        # 数组型工具（P1-1 修复后）：text 解析为 list，且必须带同型 structuredContent，
+        # 否则声明了 array outputSchema 的工具会被严格 SDK 判为缺结构化内容。
         r_list = rpc({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
                       "params": {"name": "wr800_sms_list", "arguments": {}}})
         check("sms_list payload is array",
               isinstance(json.loads(r_list["result"]["content"][0]["text"]), list)
-              and "structuredContent" not in r_list["result"], r_list)
+              and isinstance(r_list["result"].get("structuredContent"), list), r_list)
         # wifi_scan_results：mock 无扫描缓存时应诚实返回 isError，不得伪造结果
         r_scan = rpc({"jsonrpc": "2.0", "id": 12, "method": "tools/call",
                       "params": {"name": "wifi_scan_results", "arguments": {}}})

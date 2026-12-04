@@ -211,7 +211,8 @@ static void do_tools_list(mcp_server_t*s,int id,char*out,int cap){
     rpc_ok(id,r,0,out,cap);
 }
 
-void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
+void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap,
+                const char*hdr_ver,const char*hdr_method){
     g_http_status=200;
     jtok*t=g_arg_tokens;int n=mcp_jparse(req,t,MCP_MAX_TOKENS);
     int id=0,has_id=0,params=-1;char mname[64]={0};
@@ -224,6 +225,28 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
 
     /* 2026-07-28 无状态：每个请求 _meta 必带协议版本；不支持 → -32022 */
     char ver[32]={0};get_meta_version(req,t,n,params,ver,sizeof(ver));
+
+    /* P1-3：MCP 2026-07-28 校验阶梯 rung-2 —— 传输层 header 与 body 信封一致性。
+       规范顺序：rung-1(_meta 完整) → rung-2(header 一致) → rung-3(supported version)。
+       header 与 body 不一致 → -32020（HeaderMismatch），HTTP 400。
+       只在 body 版本非空时比对；缺失版本由下方 rung-3 报 -32022，避免掩盖缺 _meta。
+       不改变协议方向：仍只接受 2026-07-28，不引入任何旧协议兼容层。 */
+    if(ver[0]){
+        if(hdr_ver&&*hdr_ver&&strcmp(hdr_ver,ver)){
+            char data[160];int d=0;
+            mcp_appf(data,&d,sizeof(data),"{\"supported\":[\"" MCP_VERSION "\"],\"requested\":");
+            mcp_appj(data,&d,sizeof(data),hdr_ver);
+            mcp_appf(data,&d,sizeof(data),",\"bodyVersion\":");
+            mcp_appj(data,&d,sizeof(data),ver);
+            mcp_appf(data,&d,sizeof(data),"}");
+            rpc_err(id,ERR_HEADER_MISMATCH,"Protocol version header mismatch",data,out,cap);
+            return;
+        }
+        if(hdr_method&&*hdr_method&&strcmp(hdr_method,mname)){
+            rpc_err(id,ERR_HEADER_MISMATCH,"Method header mismatch",NULL,out,cap);
+            return;
+        }
+    }
     if(!ver[0]||strcmp(ver,MCP_VERSION)){
         char data[128];snprintf(data,sizeof(data),"{\"supported\":[\"" MCP_VERSION "\"],\"requested\":");
         int o=(int)strlen(data);mcp_appj(data,&o,sizeof(data),ver[0]?ver:"");
@@ -260,9 +283,12 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
         char*r=g_r2;int o=0;
         mcp_appf(r,&o,MCP_BUF,"{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":");
         mcp_appj(r,&o,MCP_BUF,payload);mcp_appf(r,&o,MCP_BUF,"}]");
-        /* structuredContent：payload 若是 JSON 对象则原样放（任意 JSON 均可 2026） */
-        int pl=(int)strlen(payload);int isobj=pl>1&&payload[0]=='{';
-        if(isobj&&!err){mcp_appf(r,&o,MCP_BUF,",\"structuredContent\":");mcp_appf(r,&o,MCP_BUF,"%s",payload);}
+        /* structuredContent：2026-07-28 允许任意 JSON。对象和数组型工具结果都必须带，
+           否则声明了 outputSchema 的数组工具(wr800_sms_list/wifi_profiles)会被严格 SDK
+           判为 "has an output schema but did not return structured content"（P1-1）。 */
+        int pl=(int)strlen(payload);
+        int isjson = pl>1 && ((payload[0]=='{')||(payload[0]=='['));
+        if(isjson&&!err){mcp_appf(r,&o,MCP_BUF,",\"structuredContent\":");mcp_appf(r,&o,MCP_BUF,"%s",payload);}
         if(err)mcp_appf(r,&o,MCP_BUF,",\"isError\":true");
         result_tail(r,&o,MCP_BUF,0);
         rpc_ok(id,r,0,out,cap);return;
@@ -274,7 +300,7 @@ void mcp_handle(mcp_server_t*s,const char*req,char*out,int cap){
 void mcp_serve_stdio(mcp_server_t*s){
     char *line=g_line;
     while(fgets(line,MCP_BUF,stdin)){
-        char *out=g_out;out[0]=0;mcp_handle(s,line,out,MCP_BUF+512);
+        char *out=g_out;out[0]=0;mcp_handle(s,line,out,MCP_BUF+512,NULL,NULL);
         if(out[0]){printf("%s\n",out);fflush(stdout);}
     }
 }
@@ -306,6 +332,31 @@ static int check_bearer(const char *req, const char *expect) {
         }
     }
     return 0;
+}
+/* 大小写不敏感地提取一个 HTTP 请求头的值到 out（P1-3）：找不到/空值返回 0。
+   与 check_bearer 同一套逐字符小写比较，兼容真机 LFLF 分隔。 */
+static int get_header(const char *req, const char *name, char *out, int cap) {
+    const char *p = req;
+    static const char *sep[2] = {"\r\n", "\n"};
+    for (int s = 0; s < 2; s++) {
+        p = req;
+        while ((p = strstr(p, sep[s])) != NULL) {
+            p += strlen(sep[s]);
+            if (!*p) break;
+            int i = 0;
+            for (; name[i] && p[i]; i++) {
+                char c = p[i]; if (c >= 0x41 && c <= 0x5a) c |= 0x20;
+                if (c != name[i]) break;
+            }
+            if (name[i] == 0 && p[i] == ':') {
+                const char *v = p + i + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                int k = 0; while (*v && *v != '\r' && *v != '\n' && k < cap - 1) out[k++] = *v++;
+                out[k] = 0; return 1;
+            }
+        }
+    }
+    out[0] = 0; return 0;
 }
 
 void mcp_serve_http(mcp_server_t*s,const char*host,int port){
@@ -357,7 +408,12 @@ void mcp_serve_http(mcp_server_t*s,const char*host,int port){
         }else if(!auth){
             snprintf(out,MCP_BUF+512,"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         }else{
-            char *res=g_res;mcp_handle(s,body,res,MCP_BUF);
+            /* P1-3：提取传输层协议头，交给 handle 做 rung-2 一致性校验 */
+            char hv[64]={0},hm[64]={0};
+            get_header(req,"mcp-protocol-version",hv,sizeof(hv));
+            get_header(req,"mcp-method",hm,sizeof(hm));
+            char *res=g_res;mcp_handle(s,body,res,MCP_BUF,
+                                       hv[0]?hv:NULL, hm[0]?hm:NULL);
             const char*hs = g_http_status==404?"404 Not Found":g_http_status==400?"400 Bad Request":"200 OK";
             snprintf(out,MCP_BUF+512,"HTTP/1.0 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",hs,(int)strlen(res),res);
         }

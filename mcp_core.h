@@ -73,8 +73,11 @@ void mcp_register(mcp_server_t *s, const char *name, const char *title,
                   int (*call)(void *, const char *, char *, int));
 int  mcp_find_tool(mcp_server_t *s, const char *name);
 
-/* JSON-RPC 分发：处理一条请求串（2026-07-28 无状态，每请求自带 _meta） */
-void mcp_handle(mcp_server_t *s, const char *req, char *out, int cap);
+/* JSON-RPC 分发：处理一条请求串（2026-07-28 无状态，每请求自带 _meta）
+   hdr_ver/hdr_method 为传输层提取的 MCP-Protocol-Version / Mcp-Method（stdio 传 NULL）。
+   二者非 NULL 时必须与 body 的 _meta.protocolVersion / method 一致，否则 -32020（P1-3）。 */
+void mcp_handle(mcp_server_t *s, const char *req, char *out, int cap,
+                const char *hdr_ver, const char *hdr_method);
 
 /* 传输 */
 void mcp_serve_stdio(mcp_server_t *s);
