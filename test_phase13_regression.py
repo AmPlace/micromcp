@@ -112,10 +112,12 @@ def main():
         # ---- P2-5 sms_capacity 描述/schema 一致 ----
         desc = tools["wr800_sms_capacity"]["description"]
         schema = json.dumps(tools["wr800_sms_capacity"]["outputSchema"])
-        ck("P2-5 描述声明单字段并更正历史", "只返回单一字段" in desc and "系虚构" in desc, desc[:160])
-        ck("P2-5 schema 仅声明真实字段", "sms_nv_total" not in schema and "sms_capacity_info" in schema, schema[:160])
+        ck("P2-5 描述标注时变(注册后8字段)", "SIM 注册" in desc and "降级" in desc, desc[:160])
+        ck("P2-5 schema 声明全部可能字段", all(k in schema for k in ("sms_capacity_info","sms_nv_total","sms_sim_total")), schema[:160])
         code, r = ct(url, "wr800_sms_capacity")
-        ck("P2-5 返回单字段合法 JSON", set(r["result"]["structuredContent"]) == {"sms_capacity_info"})
+        allowed = {"sms_capacity_info","sms_nv_total","sms_sim_total","sms_nv_rev_total","sms_nv_send_total",
+                   "sms_nv_draftbox_total","sms_sim_rev_total","sms_sim_send_total","sms_sim_draftbox_total"}
+        ck("P2-5 返回字段均在 schema 内", set(r["result"]["structuredContent"]) <= allowed, set(r["result"]["structuredContent"]))
 
         # ---- P2-6 uplink_capabilities 描述无过时标记 ----
         ucd = tools["uplink_capabilities"]["description"]

@@ -731,8 +731,12 @@ static int ap_clients(char *out, int cap) {
        $5=="wlan0" 故真机恒 0。改为优先统计 br0 上已完成解析(Flags=0x2)的条目，
        wlan0/wlan0-vxd 作为兜底。语义：这是 ARP 缓存中的在线客户端近似值，
        不等于 hostapd 精确无线关联数（见 description）。 */
+    /* P2-7 再修正：/proc/net/arp 列序为 IP($1) HWtype($2) Flags($3) HWaddr($4) Mask($5) Device($6)。
+       旧代码(含阶段十三初修)误用 $5(Mask,值为'*')匹配接口名 → 恒 0；真机实测 Device 在 $6。
+       注意：br0 上的 0x2 条目包含 USB 网卡客户端(如 Mac 192.168.100.100)和 Wi-Fi 热点客户端，
+       这是 ARP 在网观测数，不是纯无线关联数（本固件无 hostapd_cli，无法精确取无线关联）。 */
     snprintf(g_hcmd, sizeof(g_hcmd),
-             "awk 'NR>1 && $3==\"0x2\" && ($5==\"br0\"||$5==\"wlan0\"||$5==\"wlan0-vxd\") {n++} END{print n+0}' /proc/net/arp 2>/dev/null");
+             "awk 'NR>1 && $3==\"0x2\" && ($6==\"br0\"||$6==\"wlan0\"||$6==\"wlan0-vxd\") {n++} END{print n+0}' /proc/net/arp 2>/dev/null");
     FILE *p = popen(g_hcmd, "r"); if (!p) return -1;
     char buf[64] = {0}; int ok = 0;
     if (fgets(buf, sizeof(buf), p)) { char *nl = strchr(buf, '\n'); if (nl) *nl = 0; if (buf[0]) { snprintf(out, cap, "%s", buf); ok = 1; } }
@@ -903,10 +907,12 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     #define OUT_NET "{\"type\":\"object\",\"description\":\"detail=false 为 network_type/sub_network_type/network_provider/modem_main_state/ppp_status/wan_ipaddr/signalbar/simcard_roam；detail=true 为完整原厂快照\"}"
     #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段当次原厂未上报(非调用失败，不虚构数值)；字段可能部分或全部为空，取决于 SIM 注册/驻网状态，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有值\"}"
     #define OUT_SMS_LIST "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"number\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"unread\":{\"type\":\"boolean\"}}}}"
-    /* P2-5 根因：原厂 cmd=sms_capacity_info 实测只返回单字段且为空串（api-inventory.md:43
-       实测"（空）"、client.py:40 SMS_CAPACITY_FIELDS 亦为该单字段）。旧 description/outputSchema
-       虚构了 sms_nv_total 等从未存在的字段。修复为与真实响应一致的单字段结构。 */
-    #define OUT_SMS_CAP "{\"type\":\"object\",\"properties\":{\"sms_capacity_info\":{\"type\":\"string\",\"description\":\"原厂 sms_capacity_info 原始值；本固件实测为空串，表示未上报细分容量\"}},\"description\":\"原厂 cmd=sms_capacity_info 的单字段快照；本固件该字段为空串（未上报）\"}"
+    /* P2-5 部署后复验修正：原厂 cmd=sms_capacity_info 的返回随时序变化——无 SIM/未注册时
+       只返回单字段空串（黑盒 12:51 观测、api-inventory 早期实测为空），SIM 注册后会返回
+       sms_nv_total 等 8 个真实计数字段（13:57 真机实测 nv_total=20/sim_total=50）。
+       故 outputSchema 声明全部可能的字段（jsonschema 默认允许缺省字段），description 如实
+       说明时变，不把真机会返回的字段误判为"虚构"。 */
+    #define OUT_SMS_CAP "{\"type\":\"object\",\"properties\":{\"sms_capacity_info\":{\"type\":\"string\"},\"sms_nv_total\":{\"type\":\"string\"},\"sms_sim_total\":{\"type\":\"string\"},\"sms_nv_rev_total\":{\"type\":\"string\"},\"sms_nv_send_total\":{\"type\":\"string\"},\"sms_nv_draftbox_total\":{\"type\":\"string\"},\"sms_sim_rev_total\":{\"type\":\"string\"},\"sms_sim_send_total\":{\"type\":\"string\"},\"sms_sim_draftbox_total\":{\"type\":\"string\"}},\"description\":\"原厂 cmd=sms_capacity_info 快照。SIM 注册后返回 sms_nv_total/sms_sim_total 等 8 个容量计数（字符串）；无 SIM 或未注册时降级为单字段 sms_capacity_info 空串。两组字段均可能出现，缺省即该次未上报。\"}"
     #define OUT_UNREAD "{\"type\":\"object\",\"properties\":{\"sms_unread_num\":{\"type\":\"string\"}}}"
     #define OUT_SCAN "{\"type\":\"object\",\"description\":\"原厂 m_netselect_status/contents 字段；写模式会先触发扫描\"}"
     #define OUT_PROBE "{\"type\":\"object\",\"properties\":{\"avg_latency_ms\":{\"type\":\"number\"},\"packet_loss_pct\":{\"type\":\"number\"},\"scope\":{\"type\":\"string\"}}}"
@@ -941,7 +947,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
         "读取原厂短信存储并按 id 倒序列出。limit 条数 1-200(默认20)；unread_only=true 只返回未读；mask=none(默认)号码与内容明文、number=号码掩码、all=号码掩码且内容替换为 [REDACTED len=N]。内容由 UTF-16BE hex 转 UTF-8。返回数组每项含 id/number/content/date/tag/unread。只读、不删短信。",
         CAP_VERIFIED,1,0,SCH_SMS,OUT_SMS_LIST,t_sms_list);
     mcp_register(s,"wr800_sms_capacity","短信存储容量",
-        "查询原厂短信容量(cmd=sms_capacity_info)。注意：本固件实测该接口只返回单一字段 sms_capacity_info 且为空串（固件未上报细分容量，见 api-inventory 实测表和 client.py SMS_CAPACITY_FIELDS），不提供 sms_nv_total/sms_sim_total 等分项计数——历史描述中的分项字段系虚构，已更正。只读、无参数。",
+        "查询原厂短信容量(cmd=sms_capacity_info)。返回随时序变化：SIM 注册后返回 sms_nv_total、sms_sim_total、sms_nv_rev_total/send_total/draftbox_total 及对应 sms_sim_* 共 8 个容量计数(字符串)；无 SIM 或未注册时降级为单字段 sms_capacity_info 空串(不虚构数值)。黑盒阶段(12:51)曾观测到空单字段，部署后真机(13:57,联通卡已注册)实测返回完整 8 字段真实值。只读、无参数。",
         CAP_VERIFIED,1,0,SCH_BASIC,OUT_SMS_CAP,t_capacity);
     mcp_register(s,"wr800_sms_unread","未读短信计数",
         "查询原厂未读短信计数(cmd=sms_unread_num)，返回 {\"sms_unread_num\":\"...\"}。只读、无参数。真机该字段可能为空串，此时用 wr800_sms_list(unread_only=true) 的数组条数代替。",
@@ -988,7 +994,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
         "写入上行模式：mode 必须是 cellular-only/wifi-only/auto 之一。经 uplink-ctl MODE_SET 生效，需 --allow-write。cellular-only 清理 NAT/默认路由恢复原厂蜂窝；wifi-only 用已保存 profile 连接 wlan0-vxd 并装 NAT；auto 在 Wi-Fi 探测失败时回退蜂窝。单次调用即生效，无确认令牌。",
         CAP_VERIFIED,0,1,SCH_MODE_SET,OUT_MODE,t_uplink_mode_set);
     mcp_register(s,"wr800_health","聚合健康快照",
-        "一次性聚合健康快照：每次调用现采，无常驻进程、无高频轮询。返回 system(cpu_usage,mem_total_kb,mem_free_kb,uptime_s,load_avg)、processes(micromcp/uplink-manager/hostapd/udhcpd = running/stopped/zombie)、ap、sim、network、power。ap 组内三个指标来源不同、不可混用：ap_clients_associated 来自 /proc/net/arp 中 br0/wlan0 上 Flags=0x2 的已完成解析条目，是热点在网客户端的近似值（本固件无 hostapd_cli，非精确无线关联数）；dhcp_leases_count 是 udhcpd.leases 租约文件的历史租约累计数（含已过期，不代表当前在线）；二者是不同口径。sim(sim_slot,sim_select_policy,sim_detected,operator,network_type,rsrp)、network(configured_mode,actual_uplink 实际出口,default_gw,dns,subnet_conflict)、power(battery_percent,charging)。取不到的数据源填字符串 \"unavailable\"，身份字段不输出原值。与 wr800_status(精简原厂摘要)、wr800_network(完整原厂字段)分工不同。",
+        "一次性聚合健康快照：每次调用现采，无常驻进程、无高频轮询。返回 system(cpu_usage,mem_total_kb,mem_free_kb,uptime_s,load_avg)、processes(micromcp/uplink-manager/hostapd/udhcpd = running/stopped/zombie)、ap、sim、network、power。ap 组内三个指标来源不同、不可混用：ap_clients_associated 来自 /proc/net/arp 中 br0 上 Flags=0x2 的已完成解析条目，是桥接网段在网客户端的 ARP 观测数（br0 同时含 Wi-Fi 热点 wlan0 与 USB 网卡 usblan0，故该值包含 USB 客户端，不等于纯 Wi-Fi 关联数；本固件无 hostapd_cli，无法精确取无线关联）；dhcp_leases_count 是 udhcpd.leases 租约文件的历史租约累计数（含已过期，不代表当前在线）；三者(ARP观测/无线关联/DHCP租约)统计口径不同，不可混用。sim(sim_slot,sim_select_policy,sim_detected,operator,network_type,rsrp)、network(configured_mode,actual_uplink 实际出口,default_gw,dns,subnet_conflict)、power(battery_percent,charging)。取不到的数据源填字符串 \"unavailable\"，身份字段不输出原值。与 wr800_status(精简原厂摘要)、wr800_network(完整原厂字段)分工不同。",
         CAP_UNVERIFIED,1,0,SCH_BASIC,OUT_HEALTH,t_health);
     mcp_register(s,"wifi_scan","Wi-Fi 主动扫描(写)",
         "主动 Wi-Fi 扫描：通过 uplink-ctl SCAN 请求 manager 刷新/触发扫描缓存，可能改变扫描状态，故标为写工具(需 --allow-write)。当前固件 manager 的 SCAN 返回 available:false(无可用扫描后端)，不会伪造扫描结果；只读查询请用 wifi_scan_results。",
