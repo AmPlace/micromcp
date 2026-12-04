@@ -35,7 +35,7 @@
 | wifi_status 畸形 JSON（`"ssid":"\""`） | out/acceptance/call_wifi_status.json | t_wifi_status 用 tolerant_str 容错；mcp_appj 补 null 结尾根治缓冲残留 | 真机 health/wifi_status JSON 合法，43/43 SDK |
 | mcp_appj 缺 null 结尾（间歇双引号） | 真机 health 间歇 `6.67""` | mcp_appj 结尾写 `b[*len]=0` | 连续3次 SDK 43/43 稳定 |
 | fields 参数解析（无参返回 `{"all":""}`） | call_wr800_signal_detail_noarg/traffic_noarg | SCH_FIELDS 改为 string 逗号分隔；handler 无参返回全部 | test 验证无参全字段 |
-| IMEI/IMSI/ICCID 泄漏 | device_info 全号 865025070654950/460017... | mask_imei(前6后2)、keep_prefix(前6)、身份字段脱敏 | 测试断言无15位连续数字、无原始字段 |
+| IMEI/IMSI/ICCID 泄漏 | device_info 全号 完整IMEI（已脱敏）/460017... | mask_imei(前6后2)、keep_prefix(前6)、身份字段脱敏 | 测试断言无15位连续数字、无原始字段 |
 | uplink_mode_set 缺参数定义 | 空 schema | SCH_MODE_SET + mode enum + required | tools/list schema 完整 |
 | 主动扫描 vs 只读缓存权限 | — | wifi_scan_results 只读缓存；主动扫描归写工具 | 描述与权限一致 |
 | description/schema 机械空 | tools_list.json 全 `[verified] WR800 xxx` | 23 工具真实中文描述 + inputSchema + outputSchema | SDK list_tools 校验通过 |
