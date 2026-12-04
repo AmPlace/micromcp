@@ -84,3 +84,7 @@ python3 test_client_compat.py     # 32 passed
 sh build-docker.sh                # 需要 colima/Docker
 # qemu 实跑见 research/12 记录
 ```
+
+## 2026-12-05 · actual_uplink 语义修正（离线）
+
+`wr800_health.network.actual_uplink` 改为基于内核路由（`ip route get`，纯查表不发包）+ NAT 字节计数判断 LAN 客户端真实出口，返回 cellular/wifi/mixed/unknown，并新增 `uplink_basis` 依据字段；不再因 ppp_connected 优先命中错报 cellular。不发包、不探测、不轮询、不改 uplink-manager。详见 `wr800-mcp/research/30-actual-uplink语义修复.md`。ARM 100848B / MD5 2b6718c6e5f18d9d57ae19614bd6ee7a（仅本地 out/，未部署）。

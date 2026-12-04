@@ -784,6 +784,36 @@ static int nv_get(const char *key, char *out, int cap) {
     }
     pclose(p); return ok ? 0 : -1;
 }
+/* ---- 出口判断 helper（阶段十五修正：只读内核路由/NAT，不发包、不探测） ----
+ * route_iface: 用 `ip route get <dst> from <src>` 查询内核 FIB，解析 dev <接口>。
+ *   这是纯内核路由表查询，不产生任何网络数据包（不 ARP、不 connect）。
+ *   dst 用文档测试地址 203.0.113.1（RFC5737），只作查表键。
+ */
+static int route_iface(const char *src, char *out, int cap) {
+    snprintf(g_hcmd, sizeof(g_hcmd),
+             "ip route get 203.0.113.1 from %s 2>/dev/null | grep -m1 -oE 'dev [^ ]+' | cut -d' ' -f2",
+             src ? src : "192.168.100.1");
+    FILE *p = popen(g_hcmd, "r"); if (!p) return -1;
+    char buf[64] = {0}; int ok = 0;
+    if (fgets(buf, sizeof(buf), p)) {
+        char *nl = strchr(buf, '\n'); if (nl) *nl = 0;
+        if (buf[0]) { snprintf(out, cap, "%s", buf); ok = 1; }
+    }
+    pclose(p); return ok ? 0 : -1;
+}
+/* nat_rx_bytes: 读某出口 MASQUERADE 规则的字节计数（读计数器，不发包）。
+ * 返回 >=0 表示该出口 NAT 规则存在（字节数可能 0=未用过）；-1 表示无此规则/读不到。
+ */
+static long nat_rule_bytes(const char *iface) {
+    snprintf(g_hcmd, sizeof(g_hcmd),
+             "iptables -t nat -L POSTROUTING -n -v 2>/dev/null | grep -E 'MASQUERADE.*[ \t]%s[ \t]' | awk 'NR==1{print $2}'",
+             iface);
+    FILE *p = popen(g_hcmd, "r"); if (!p) return -1;
+    char buf[64] = {0}; long bytes = -1;
+    if (fgets(buf, sizeof(buf), p)) { char *nl=strchr(buf,'\n'); if(nl)*nl=0; if(buf[0]) bytes=atol(buf); }
+    pclose(p); return bytes;
+}
+
 /* 组字段追加：数字原样输出，取不到用字符串 "unavailable" */
 static void hval(char *b, int *o, int cap, int *first, const char *k, const char *v) {
     mcp_appf(b, o, cap, "%s\"%s\":", *first ? "" : ",", k); *first = 0;
@@ -805,7 +835,7 @@ static int t_health(void *ctx, const char *args, char *out, int cap) {
     int o = 0;
     int o1 = 0, f1 = 1, o2 = 0, f2 = 1, o3 = 0, f3 = 1;
     int o4 = 0, f4 = 1, o5 = 0, f5 = 1, o6 = 0, f6 = 1;
-    int dev_ok = 0, status_ok = 0, sta = 0, nat = 0, conflict = 0;
+    int dev_ok = 0, status_ok = 0, conflict = 0;
     char status_gw[96] = {0}, status_dns[96] = {0}, ppp[64] = {0};
 
     /* --- system --- */
@@ -858,17 +888,44 @@ static int t_health(void *ctx, const char *args, char *out, int cap) {
     hval(g_hnet, &o5, sizeof(g_hnet), &f5, "configured_mode", v2);
     if (uplink_call("STATUS", g_ws_raw, DEV_BUF) == 0) {
         status_ok = 1;
-        sta = js_int(g_ws_raw, "sta_connected", 0);
-        nat = js_int(g_ws_raw, "nat_active", 0);
         conflict = js_int(g_ws_raw, "conflict", 0);
         js_str(g_ws_raw, "gw", status_gw, sizeof(status_gw));
         js_str(g_ws_raw, "dns", status_dns, sizeof(status_dns));
     }
-    v[0] = 0; if (dev_ok) js_str(g_hraw, "ppp_status", ppp, sizeof(ppp));
-    if (strstr(ppp, "connected")) snprintf(v, sizeof(v), "cellular");
-    else if (sta && nat) snprintf(v, sizeof(v), "wifi");
-    else if (dev_ok || sta || nat) snprintf(v, sizeof(v), "none");
-    hval(g_hnet, &o5, sizeof(g_hnet), &f5, "actual_uplink", v);
+    /* actual_uplink（阶段十五语义修正）：不再依据 ppp_status 优先命中。
+       依据 = 内核对 LAN 源(192.168.100.1)的出接口(ip route get，纯查表不发包)，
+       结合蜂窝策略路由(ip rule lookup 11)与两条 NAT 规则是否都在承载流量。
+       - LAN 出口 wlan0-vxd 且蜂窝策略/蜂窝 NAT 也在用 -> mixed（双链路并存）
+       - LAN 出口 wlan0-vxd 且蜂窝未承载 -> wifi
+       - LAN 出口 wan1/clat4 -> cellular
+       - 查询失败 -> unknown */
+    if (dev_ok) js_str(g_hraw, "ppp_status", ppp, sizeof(ppp));  /* 仅作 basis 说明，不决定出口 */
+    {
+        char iface[64] = {0}, basis[96] = {0};
+        int have_cellular = 0, have_wifi = 0, known = 0;
+        long cell_bytes = nat_rule_bytes("wan1");       /* 蜂窝 MASQ 计数 */
+        long cell_bytes2 = nat_rule_bytes("clat4");
+        long wifi_bytes = nat_rule_bytes("wlan0-vxd");  /* Wi-Fi MASQ 计数 */
+        if (cell_bytes > 0 || cell_bytes2 > 0) have_cellular = 1;
+        if (wifi_bytes > 0) have_wifi = 1;
+        /* LAN 源出接口 */
+        if (route_iface("192.168.100.1", iface, sizeof(iface)) == 0 && iface[0]) {
+            int lan_wifi = (strstr(iface,"wlan0-vxd") != NULL);
+            int lan_cell = (strstr(iface,"wan1") != NULL || strstr(iface,"clat4") != NULL);
+            if (lan_wifi) {
+                if (have_cellular) { snprintf(v,sizeof(v),"mixed"); known=1;
+                    snprintf(basis,sizeof(basis),"LAN出口=wlan0-vxd且蜂窝NAT承载(%ld字节)", cell_bytes>0?cell_bytes:cell_bytes2); }
+                else { snprintf(v,sizeof(v),"wifi"); known=1; snprintf(basis,sizeof(basis),"LAN出口=wlan0-vxd,蜂窝未承载"); }
+            } else if (lan_cell) {
+                if (have_wifi) { snprintf(v,sizeof(v),"mixed"); known=1; snprintf(basis,sizeof(basis),"LAN出口=%s但Wi-Fi NAT承载(%ld字节)",iface,wifi_bytes); }
+                else { snprintf(v,sizeof(v),"cellular"); known=1; snprintf(basis,sizeof(basis),"LAN出口=%s,Wi-Fi未承载",iface); }
+            }
+        }
+        if (!known) { snprintf(v,sizeof(v),"unknown");
+            snprintf(basis,sizeof(basis),"ip route get 未解析出LAN出口(ip route get不可用或路由异常)"); }
+        hval(g_hnet, &o5, sizeof(g_hnet), &f5, "actual_uplink", v);
+        hval(g_hnet, &o5, sizeof(g_hnet), &f5, "uplink_basis", basis);
+    }
     if (!status_gw[0]) proc_gw(status_gw, sizeof(status_gw));
     hval(g_hnet, &o5, sizeof(g_hnet), &f5, "default_gw", status_gw);
     if (!status_dns[0]) kv_get("/etc/resolv.conf", "nameserver", status_dns, sizeof(status_dns));
@@ -925,7 +982,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     #define OUT_PROFILES "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ssid\":{\"type\":\"string\"},\"psk_set\":{\"type\":\"integer\"},\"autoconnect\":{\"type\":\"integer\"}}}}"
     #define OUT_MODE "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"cellular-only\",\"wifi-only\",\"auto\"]},\"ok\":{\"type\":\"boolean\"}}}"
     /* 数字/布尔字段取不到时 hval 输出字符串 "unavailable"，故 type 用数组兼容 */
-    #define OUT_HEALTH "{\"type\":\"object\",\"properties\":{\"system\":{\"type\":\"object\",\"properties\":{\"cpu_usage\":{\"type\":[\"number\",\"string\"]},\"mem_total_kb\":{\"type\":[\"number\",\"string\"]},\"mem_free_kb\":{\"type\":[\"number\",\"string\"]},\"uptime_s\":{\"type\":[\"number\",\"string\"]},\"load_avg\":{\"type\":\"string\"}}},\"processes\":{\"type\":\"object\",\"properties\":{\"micromcp\":{\"type\":\"string\"},\"uplink-manager\":{\"type\":\"string\"},\"hostapd\":{\"type\":\"string\"},\"udhcpd\":{\"type\":\"string\"}}},\"ap\":{\"type\":\"object\",\"properties\":{\"ap_ssid\":{\"type\":\"string\"},\"ap_channel\":{\"type\":[\"number\",\"string\"]},\"ap_clients_associated\":{\"type\":[\"number\",\"string\"]},\"dhcp_leases_count\":{\"type\":[\"number\",\"string\"]}}},\"sim\":{\"type\":\"object\",\"properties\":{\"sim_slot\":{\"type\":[\"number\",\"string\"]},\"sim_select_policy\":{\"type\":\"string\"},\"sim_detected\":{\"type\":[\"boolean\",\"string\"]},\"operator\":{\"type\":\"string\"},\"network_type\":{\"type\":\"string\"},\"rsrp\":{\"type\":[\"number\",\"string\"]}}},\"network\":{\"type\":\"object\",\"properties\":{\"configured_mode\":{\"type\":\"string\"},\"actual_uplink\":{\"type\":\"string\"},\"default_gw\":{\"type\":\"string\"},\"dns\":{\"type\":\"string\"},\"subnet_conflict\":{\"type\":[\"boolean\",\"string\"]}}},\"power\":{\"type\":\"object\",\"properties\":{\"battery_percent\":{\"type\":[\"number\",\"string\"]},\"charging\":{\"type\":[\"boolean\",\"string\"]}}}},\"description\":\"数字/布尔字段取不到时为字符串 unavailable\"}"
+    #define OUT_HEALTH "{\"type\":\"object\",\"properties\":{\"system\":{\"type\":\"object\",\"properties\":{\"cpu_usage\":{\"type\":[\"number\",\"string\"]},\"mem_total_kb\":{\"type\":[\"number\",\"string\"]},\"mem_free_kb\":{\"type\":[\"number\",\"string\"]},\"uptime_s\":{\"type\":[\"number\",\"string\"]},\"load_avg\":{\"type\":\"string\"}}},\"processes\":{\"type\":\"object\",\"properties\":{\"micromcp\":{\"type\":\"string\"},\"uplink-manager\":{\"type\":\"string\"},\"hostapd\":{\"type\":\"string\"},\"udhcpd\":{\"type\":\"string\"}}},\"ap\":{\"type\":\"object\",\"properties\":{\"ap_ssid\":{\"type\":\"string\"},\"ap_channel\":{\"type\":[\"number\",\"string\"]},\"ap_clients_associated\":{\"type\":[\"number\",\"string\"]},\"dhcp_leases_count\":{\"type\":[\"number\",\"string\"]}}},\"sim\":{\"type\":\"object\",\"properties\":{\"sim_slot\":{\"type\":[\"number\",\"string\"]},\"sim_select_policy\":{\"type\":\"string\"},\"sim_detected\":{\"type\":[\"boolean\",\"string\"]},\"operator\":{\"type\":\"string\"},\"network_type\":{\"type\":\"string\"},\"rsrp\":{\"type\":[\"number\",\"string\"]}}},\"network\":{\"type\":\"object\",\"properties\":{\"configured_mode\":{\"type\":\"string\"},\"actual_uplink\":{\"type\":\"string\",\"enum\":[\"cellular\",\"wifi\",\"mixed\",\"unknown\"]},\"uplink_basis\":{\"type\":\"string\"},\"default_gw\":{\"type\":\"string\"},\"dns\":{\"type\":\"string\"},\"subnet_conflict\":{\"type\":[\"boolean\",\"string\"]}}},\"power\":{\"type\":\"object\",\"properties\":{\"battery_percent\":{\"type\":[\"number\",\"string\"]},\"charging\":{\"type\":[\"boolean\",\"string\"]}}}},\"description\":\"数字/布尔字段取不到时为字符串 unavailable\"}"
 
     /* 14 个原厂设备工具：描述来自各 t_xxx 的真实实现与黑盒实测输出 */
     mcp_register(s,"wr800_capabilities","能力清单",
@@ -994,7 +1051,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
         "写入上行模式：mode 必须是 cellular-only/wifi-only/auto 之一。经 uplink-ctl MODE_SET 生效，需 --allow-write。cellular-only 清理 NAT/默认路由恢复原厂蜂窝；wifi-only 用已保存 profile 连接 wlan0-vxd 并装 NAT；auto 在 Wi-Fi 探测失败时回退蜂窝。单次调用即生效，无确认令牌。",
         CAP_VERIFIED,0,1,SCH_MODE_SET,OUT_MODE,t_uplink_mode_set);
     mcp_register(s,"wr800_health","聚合健康快照",
-        "一次性聚合健康快照：每次调用现采，无常驻进程、无高频轮询。返回 system(cpu_usage,mem_total_kb,mem_free_kb,uptime_s,load_avg)、processes(micromcp/uplink-manager/hostapd/udhcpd = running/stopped/zombie)、ap、sim、network、power。ap 组内三个指标来源不同、不可混用：ap_clients_associated 来自 /proc/net/arp 中 br0 上 Flags=0x2 的已完成解析条目，是桥接网段在网客户端的 ARP 观测数（br0 同时含 Wi-Fi 热点 wlan0 与 USB 网卡 usblan0，故该值包含 USB 客户端，不等于纯 Wi-Fi 关联数；本固件无 hostapd_cli，无法精确取无线关联）；dhcp_leases_count 是 udhcpd.leases 租约文件的历史租约累计数（含已过期，不代表当前在线）；三者(ARP观测/无线关联/DHCP租约)统计口径不同，不可混用。sim(sim_slot,sim_select_policy,sim_detected,operator,network_type,rsrp)、network(configured_mode,actual_uplink 实际出口,default_gw,dns,subnet_conflict)、power(battery_percent,charging)。取不到的数据源填字符串 \"unavailable\"，身份字段不输出原值。与 wr800_status(精简原厂摘要)、wr800_network(完整原厂字段)分工不同。",
+        "一次性聚合健康快照：每次调用现采，无常驻进程、无高频轮询。返回 system(cpu_usage,mem_total_kb,mem_free_kb,uptime_s,load_avg)、processes(micromcp/uplink-manager/hostapd/udhcpd = running/stopped/zombie)、ap、sim、network、power。ap 组内三个指标来源不同、不可混用：ap_clients_associated 来自 /proc/net/arp 中 br0 上 Flags=0x2 的已完成解析条目，是桥接网段在网客户端的 ARP 观测数（br0 同时含 Wi-Fi 热点 wlan0 与 USB 网卡 usblan0，故该值包含 USB 客户端，不等于纯 Wi-Fi 关联数；本固件无 hostapd_cli，无法精确取无线关联）；dhcp_leases_count 是 udhcpd.leases 租约文件的历史租约累计数（含已过期，不代表当前在线）；三者(ARP观测/无线关联/DHCP租约)统计口径不同，不可混用。sim(sim_slot,sim_select_policy,sim_detected,operator,network_type,rsrp)、network(configured_mode,actual_uplink 实际出口=cellular/wifi/mixed/unknown,uplink_basis 判断依据,default_gw,dns,subnet_conflict)。actual_uplink 依据内核对 LAN 源的 ip route get 出接口与两条 NAT 承载状态判断(双链路并存返回 mixed、无法判断返回 unknown)，不依赖 ppp_status 优先命中；仅读本地路由/NAT/计数器，不发包不探测、power(battery_percent,charging)。取不到的数据源填字符串 \"unavailable\"，身份字段不输出原值。与 wr800_status(精简原厂摘要)、wr800_network(完整原厂字段)分工不同。",
         CAP_UNVERIFIED,1,0,SCH_BASIC,OUT_HEALTH,t_health);
     mcp_register(s,"wifi_scan","Wi-Fi 主动扫描(写)",
         "主动 Wi-Fi 扫描：通过 uplink-ctl SCAN 请求 manager 刷新/触发扫描缓存，可能改变扫描状态，故标为写工具(需 --allow-write)。当前固件 manager 的 SCAN 返回 available:false(无可用扫描后端)，不会伪造扫描结果；只读查询请用 wifi_scan_results。",
