@@ -131,7 +131,7 @@ def main():
         sc = r["result"]["structuredContent"]
         ck("P2-4 signal 空串不虚构数值", all(v == "" for v in sc.values() if isinstance(v, str)), sc)
         sd = tools["wr800_signal_detail"]["description"]
-        ck("P2-4 描述标注数据源限制", "白名单" in sd or "Web" in sd, sd[:120])
+        ck("P2-4 描述标注空值=当次未上报", "当次原厂未上报" in sd and "驻网" in sd, sd[:120])
 
         # ---- 脱敏 ----
         code, r = ct(url, "wr800_device_info")

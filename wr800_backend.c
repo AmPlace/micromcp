@@ -901,7 +901,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     #define OUT_DEVICE "{\"type\":\"object\",\"properties\":{\"cr_version\":{\"type\":\"string\"},\"wa_version\":{\"type\":\"string\"},\"hw_version\":{\"type\":\"string\"},\"imei\":{\"type\":\"string\",\"description\":\"前6后2掩码\"},\"sim_imsi_prefix\":{\"type\":\"string\",\"description\":\"仅前6位\"},\"iccid_prefix\":{\"type\":\"string\",\"description\":\"仅前6位\"},\"msisdn\":{\"type\":\"string\"}}}"
     #define OUT_SNAPSHOT "{\"type\":\"object\",\"description\":\"原厂 proc_get 返回的字段快照；身份字段已脱敏\"}"
     #define OUT_NET "{\"type\":\"object\",\"description\":\"detail=false 为 network_type/sub_network_type/network_provider/modem_main_state/ppp_status/wan_ipaddr/signalbar/simcard_roam；detail=true 为完整原厂快照\"}"
-    #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段当次原厂未上报(非调用失败，不虚构数值)；字段可能部分或全部为空，取决于 SIM 注册/驻网状态，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有值\""
+    #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段当次原厂未上报(非调用失败，不虚构数值)；字段可能部分或全部为空，取决于 SIM 注册/驻网状态，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有值\"}"
     #define OUT_SMS_LIST "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"number\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"unread\":{\"type\":\"boolean\"}}}}"
     /* P2-5 根因：原厂 cmd=sms_capacity_info 实测只返回单字段且为空串（api-inventory.md:43
        实测"（空）"、client.py:40 SMS_CAPACITY_FIELDS 亦为该单字段）。旧 description/outputSchema
