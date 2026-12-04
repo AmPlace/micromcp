@@ -901,7 +901,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     #define OUT_DEVICE "{\"type\":\"object\",\"properties\":{\"cr_version\":{\"type\":\"string\"},\"wa_version\":{\"type\":\"string\"},\"hw_version\":{\"type\":\"string\"},\"imei\":{\"type\":\"string\",\"description\":\"前6后2掩码\"},\"sim_imsi_prefix\":{\"type\":\"string\",\"description\":\"仅前6位\"},\"iccid_prefix\":{\"type\":\"string\",\"description\":\"仅前6位\"},\"msisdn\":{\"type\":\"string\"}}}"
     #define OUT_SNAPSHOT "{\"type\":\"object\",\"description\":\"原厂 proc_get 返回的字段快照；身份字段已脱敏\"}"
     #define OUT_NET "{\"type\":\"object\",\"description\":\"detail=false 为 network_type/sub_network_type/network_provider/modem_main_state/ppp_status/wan_ipaddr/signalbar/simcard_roam；detail=true 为完整原厂快照\"}"
-    #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段原厂 Web cmd 白名单未上报(数据源限制，非调用失败)，不虚构数值；字段可能部分或全部为空，取决于 SIM 注册状态与固件开放程度\"}"
+    #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段当次原厂未上报(非调用失败，不虚构数值)；字段可能部分或全部为空，取决于 SIM 注册/驻网状态，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有值\""
     #define OUT_SMS_LIST "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"number\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"unread\":{\"type\":\"boolean\"}}}}"
     /* P2-5 根因：原厂 cmd=sms_capacity_info 实测只返回单字段且为空串（api-inventory.md:43
        实测"（空）"、client.py:40 SMS_CAPACITY_FIELDS 亦为该单字段）。旧 description/outputSchema
@@ -935,7 +935,7 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
         "detail=false(默认)只返回八个网络字段：network_type/sub_network_type/network_provider/modem_main_state/ppp_status/wan_ipaddr/signalbar/simcard_roam；detail=true 返回 wr800_status 的完整原厂字段集(身份字段仍脱敏)。与 wr800_status 的区别：本工具面向网络排障字段，status 面向整体摘要。",
         CAP_VERIFIED,1,0,SCH_NET,OUT_NET,t_network);
     mcp_register(s,"wr800_signal_detail","蜂窝信号与小区详情",
-        "读取原厂信号/小区字段：rssi、rscp、lte_rsrp、lte_rsrq、lte_snr、cell_id、lte_pci、lte_sinr、lte_earfcn、tac_code、global_cell_id、cell_id_list。不传 fields 时一次返回全部12项(推荐)；fields 是可选逗号分隔字符串(如 'lte_rsrp,lte_sinr,tac_code')用于只取部分。值为原厂字符串；空串表示该固件 Web cmd 白名单未上报此字段(research/08 已确认'前端有-后端Web无')，是数据源限制而非调用失败——功率/信号强度可改用 wr800_status.signalbar 或 wr800_health.sim.rsrp。本固件在 SIM 注册后 rssi/lte_rsrp/cell_id/tac_code 可能有值，未注册或原厂 Web 未开放时为空。只读，不发 AT 命令。",
+        "读取原厂信号/小区字段：rssi、rscp、lte_rsrp、lte_rsrq、lte_snr、cell_id、lte_pci、lte_sinr、lte_earfcn、tac_code、global_cell_id、cell_id_list。不传 fields 时一次返回全部12项(推荐)；fields 是可选逗号分隔字符串(如 'lte_rsrp,lte_sinr,tac_code')用于只取部分。值为原厂字符串；空串表示该字段当次原厂未上报(非调用失败、不虚构数值)——常见于 SIM 注册/驻网初期，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有真实值。若仍为空，功率/信号强度可改用 wr800_status.signalbar 或 wr800_health.sim.rsrp 交叉核对。只读，不发 AT 命令。",
         CAP_VERIFIED,1,0,SCH_FIELDS_SIG,OUT_FIELDS,t_signal);
     mcp_register(s,"wr800_sms_list","短信列表",
         "读取原厂短信存储并按 id 倒序列出。limit 条数 1-200(默认20)；unread_only=true 只返回未读；mask=none(默认)号码与内容明文、number=号码掩码、all=号码掩码且内容替换为 [REDACTED len=N]。内容由 UTF-16BE hex 转 UTF-8。返回数组每项含 id/number/content/date/tag/unread。只读、不删短信。",
