@@ -905,14 +905,14 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
     #define OUT_DEVICE "{\"type\":\"object\",\"properties\":{\"cr_version\":{\"type\":\"string\"},\"wa_version\":{\"type\":\"string\"},\"hw_version\":{\"type\":\"string\"},\"imei\":{\"type\":\"string\",\"description\":\"前6后2掩码\"},\"sim_imsi_prefix\":{\"type\":\"string\",\"description\":\"仅前6位\"},\"iccid_prefix\":{\"type\":\"string\",\"description\":\"仅前6位\"},\"msisdn\":{\"type\":\"string\"}}}"
     #define OUT_SNAPSHOT "{\"type\":\"object\",\"description\":\"原厂 proc_get 返回的字段快照；身份字段已脱敏\"}"
     #define OUT_NET "{\"type\":\"object\",\"description\":\"detail=false 为 network_type/sub_network_type/network_provider/modem_main_state/ppp_status/wan_ipaddr/signalbar/simcard_roam；detail=true 为完整原厂快照\"}"
-    #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段当次原厂未上报(非调用失败，不虚构数值)；字段可能部分或全部为空，取决于 SIM 注册/驻网状态，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有值\"}"
+    #define OUT_FIELDS "{\"type\":\"object\",\"description\":\"键为请求的字段名，值为原厂字符串。约定：空串=该字段经本进程取数路径未上报(非调用失败，不虚构数值)。注意：本固件原厂 proc_get 对设备本机源地址的这些细粒度字段常返回空，而外部 LAN 源地址可取得真实值——属取数源限制，本工具如实透传原厂返回，可能全部为空；功率/信号可看 wr800_status.signalbar，RSRP 可看 wr800_health.sim.rsrp\"}"
     #define OUT_SMS_LIST "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"number\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"unread\":{\"type\":\"boolean\"}}}}"
-    /* P2-5 部署后复验修正：原厂 cmd=sms_capacity_info 的返回随时序变化——无 SIM/未注册时
-       只返回单字段空串（黑盒 12:51 观测、api-inventory 早期实测为空），SIM 注册后会返回
-       sms_nv_total 等 8 个真实计数字段（13:57 真机实测 nv_total=20/sim_total=50）。
-       故 outputSchema 声明全部可能的字段（jsonschema 默认允许缺省字段），description 如实
-       说明时变，不把真机会返回的字段误判为"虚构"。 */
-    #define OUT_SMS_CAP "{\"type\":\"object\",\"properties\":{\"sms_capacity_info\":{\"type\":\"string\"},\"sms_nv_total\":{\"type\":\"string\"},\"sms_sim_total\":{\"type\":\"string\"},\"sms_nv_rev_total\":{\"type\":\"string\"},\"sms_nv_send_total\":{\"type\":\"string\"},\"sms_nv_draftbox_total\":{\"type\":\"string\"},\"sms_sim_rev_total\":{\"type\":\"string\"},\"sms_sim_send_total\":{\"type\":\"string\"},\"sms_sim_draftbox_total\":{\"type\":\"string\"}},\"description\":\"原厂 cmd=sms_capacity_info 快照。SIM 注册后返回 sms_nv_total/sms_sim_total 等 8 个容量计数（字符串）；无 SIM 或未注册时降级为单字段 sms_capacity_info 空串。两组字段均可能出现，缺省即该次未上报。\"}"
+    /* P2-5 最终修正（独立审查后）：原厂 cmd=sms_capacity_info 按取数源返回不同内容——
+       设备本机源地址（本进程取数路径）返回单字段空串；外部 LAN 源地址返回 8 个真实计数
+       （独立审查 adb forward 本机视角空、外部 192.168.100.100 有 sms_nv_total 等）。
+       outputSchema 声明全部可能字段（jsonschema 允许缺省），description 如实说明取数源限制，
+       不承诺一定有值、也不把外部可取的字段误判为虚构。 */
+    #define OUT_SMS_CAP "{\"type\":\"object\",\"properties\":{\"sms_capacity_info\":{\"type\":\"string\"},\"sms_nv_total\":{\"type\":\"string\"},\"sms_sim_total\":{\"type\":\"string\"},\"sms_nv_rev_total\":{\"type\":\"string\"},\"sms_nv_send_total\":{\"type\":\"string\"},\"sms_nv_draftbox_total\":{\"type\":\"string\"},\"sms_sim_rev_total\":{\"type\":\"string\"},\"sms_sim_send_total\":{\"type\":\"string\"},\"sms_sim_draftbox_total\":{\"type\":\"string\"}},\"description\":\"原厂 cmd=sms_capacity_info 快照。本进程本机取数路径下常返回单字段 sms_capacity_info 空串；外部 LAN 源地址可取得 sms_nv_total/sms_sim_total 等 8 个容量计数（字符串）。属原厂取数源限制，本工具如实透传、不保证有值。缺省字段即该次取数未上报。\"}"
     #define OUT_UNREAD "{\"type\":\"object\",\"properties\":{\"sms_unread_num\":{\"type\":\"string\"}}}"
     #define OUT_SCAN "{\"type\":\"object\",\"description\":\"原厂 m_netselect_status/contents 字段；写模式会先触发扫描\"}"
     #define OUT_PROBE "{\"type\":\"object\",\"properties\":{\"avg_latency_ms\":{\"type\":\"number\"},\"packet_loss_pct\":{\"type\":\"number\"},\"scope\":{\"type\":\"string\"}}}"
@@ -941,19 +941,19 @@ void wr800_register_tools(mcp_server_t*s,wr800_ctx_t*ctx){
         "detail=false(默认)只返回八个网络字段：network_type/sub_network_type/network_provider/modem_main_state/ppp_status/wan_ipaddr/signalbar/simcard_roam；detail=true 返回 wr800_status 的完整原厂字段集(身份字段仍脱敏)。与 wr800_status 的区别：本工具面向网络排障字段，status 面向整体摘要。",
         CAP_VERIFIED,1,0,SCH_NET,OUT_NET,t_network);
     mcp_register(s,"wr800_signal_detail","蜂窝信号与小区详情",
-        "读取原厂信号/小区字段：rssi、rscp、lte_rsrp、lte_rsrq、lte_snr、cell_id、lte_pci、lte_sinr、lte_earfcn、tac_code、global_cell_id、cell_id_list。不传 fields 时一次返回全部12项(推荐)；fields 是可选逗号分隔字符串(如 'lte_rsrp,lte_sinr,tac_code')用于只取部分。值为原厂字符串；空串表示该字段当次原厂未上报(非调用失败、不虚构数值)——常见于 SIM 注册/驻网初期，注册完成后 rssi/lte_rsrp/cell_id/tac_code 通常有真实值。若仍为空，功率/信号强度可改用 wr800_status.signalbar 或 wr800_health.sim.rsrp 交叉核对。只读，不发 AT 命令。",
+        "读取原厂信号/小区字段：rssi、rscp、lte_rsrp、lte_rsrq、lte_snr、cell_id、lte_pci、lte_sinr、lte_earfcn、tac_code、global_cell_id、cell_id_list。不传 fields 时一次返回全部12项(推荐)；fields 是可选逗号分隔字符串(如 'lte_rsrp,lte_sinr,tac_code')用于只取部分。值为原厂字符串、空串表示未上报(不虚构)。重要限制：本固件原厂 proc_get 对设备本机源地址取数时这些字段常返回空（独立审查经 adb forward 设备本机视角与 MCP 同时为空、外部 LAN 192.168.100.100 源地址同期有值 rssi=-81/cell=139566101），属原厂取数源限制，本工具如实透传、不保证有值。需要信号强度请用 wr800_status.signalbar 或 wr800_health.sim.rsrp（走不同取数路径）；如需原始信号可从 LAN 直连原厂 /reqproc/proc_get。只读，不发 AT 命令。",
         CAP_VERIFIED,1,0,SCH_FIELDS_SIG,OUT_FIELDS,t_signal);
     mcp_register(s,"wr800_sms_list","短信列表",
         "读取原厂短信存储并按 id 倒序列出。limit 条数 1-200(默认20)；unread_only=true 只返回未读；mask=none(默认)号码与内容明文、number=号码掩码、all=号码掩码且内容替换为 [REDACTED len=N]。内容由 UTF-16BE hex 转 UTF-8。返回数组每项含 id/number/content/date/tag/unread。只读、不删短信。",
         CAP_VERIFIED,1,0,SCH_SMS,OUT_SMS_LIST,t_sms_list);
     mcp_register(s,"wr800_sms_capacity","短信存储容量",
-        "查询原厂短信容量(cmd=sms_capacity_info)。返回随时序变化：SIM 注册后返回 sms_nv_total、sms_sim_total、sms_nv_rev_total/send_total/draftbox_total 及对应 sms_sim_* 共 8 个容量计数(字符串)；无 SIM 或未注册时降级为单字段 sms_capacity_info 空串(不虚构数值)。黑盒阶段(12:51)曾观测到空单字段，部署后真机(13:57,联通卡已注册)实测返回完整 8 字段真实值。只读、无参数。",
+        "查询原厂短信容量(cmd=sms_capacity_info)。返回按取数源不同：本进程从设备本机源地址取数时常只返回单字段 sms_capacity_info 空串；从外部 LAN 源地址访问同一原厂 API 可取得 sms_nv_total、sms_sim_total 及 rev/send/draftbox 等 8 个真实计数(独立审查实测)。属原厂按源地址区分的取数限制，本工具如实透传、不虚构也不保证有值。只读、无参数。",
         CAP_VERIFIED,1,0,SCH_BASIC,OUT_SMS_CAP,t_capacity);
     mcp_register(s,"wr800_sms_unread","未读短信计数",
         "查询原厂未读短信计数(cmd=sms_unread_num)，返回 {\"sms_unread_num\":\"...\"}。只读、无参数。真机该字段可能为空串，此时用 wr800_sms_list(unread_only=true) 的数组条数代替。",
         CAP_VERIFIED,1,0,SCH_BASIC,OUT_UNREAD,t_sms_unread);
     mcp_register(s,"wr800_traffic","蜂窝流量统计",
-        "读取原厂流量计数：realtime_tx_bytes、realtime_rx_bytes、monthly_tx_bytes、monthly_rx_bytes、date_month、traffic_alined_delta，值为原厂字节数字符串。不传 fields 时返回全部6项；fields 是可选逗号分隔字符串用于过滤。只读。",
+        "读取原厂流量计数：realtime_tx_bytes、realtime_rx_bytes、monthly_tx_bytes、monthly_rx_bytes、date_month、traffic_alined_delta，值为原厂字节数字符串。不传 fields 时返回全部6项；fields 是可选逗号分隔字符串用于过滤。注意与 signal_detail 同样的取数源限制：本进程本机源地址取数时这些字段可能全部为空，外部 LAN 源地址同期有真实值；本工具如实透传、不虚构。只读。",
         CAP_VERIFIED,1,0,SCH_FIELDS_TRF,OUT_FIELDS,t_traffic);
     mcp_register(s,"wr800_sim_slot","原厂卡槽字段",
         "读取原厂卡槽字段 simcard_type、esimSlot、sim_slot。只读、无参数。真机实测这三项为空串，不能用来判断当前卡槽；实际在用卡槽请用 wr800_health 的 sim_slot(来自 nv fl_esim_slot，真机为 2=外置联通卡)。",

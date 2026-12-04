@@ -112,7 +112,7 @@ def main():
         # ---- P2-5 sms_capacity 描述/schema 一致 ----
         desc = tools["wr800_sms_capacity"]["description"]
         schema = json.dumps(tools["wr800_sms_capacity"]["outputSchema"])
-        ck("P2-5 描述标注时变(注册后8字段)", "SIM 注册" in desc and "降级" in desc, desc[:160])
+        ck("P2-5 描述标注取数源限制", "取数源" in desc and "外部 LAN" in desc, desc[:160])
         ck("P2-5 schema 声明全部可能字段", all(k in schema for k in ("sms_capacity_info","sms_nv_total","sms_sim_total")), schema[:160])
         code, r = ct(url, "wr800_sms_capacity")
         allowed = {"sms_capacity_info","sms_nv_total","sms_sim_total","sms_nv_rev_total","sms_nv_send_total",
@@ -133,7 +133,7 @@ def main():
         sc = r["result"]["structuredContent"]
         ck("P2-4 signal 空串不虚构数值", all(v == "" for v in sc.values() if isinstance(v, str)), sc)
         sd = tools["wr800_signal_detail"]["description"]
-        ck("P2-4 描述标注空值=当次未上报", "当次原厂未上报" in sd and "驻网" in sd, sd[:120])
+        ck("P2-4 描述标注取数源限制", "取数源" in sd and "本机源" in sd, sd[:120])
 
         # ---- 脱敏 ----
         code, r = ct(url, "wr800_device_info")
