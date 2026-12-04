@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""MicroMCP 回归测试：native C 二进制对 mock 设备做协议测试。
+"""MicroMCP 回归测试：native C 二进制对 mock 设备做协议测试（适配 MCP 2026-07-28）。
 
 - stdio 模式：底层写 JSON-RPC 请求，读响应
 - http 模式：POST /mcp
-覆盖：initialize/tools/list/capabilities/只读工具/写默认拒绝/令牌认证/两段发短信
+覆盖：server/discover（替代已移除的 initialize）/tools/list/能力描述/只读工具/
+写默认拒绝（isError:true）/令牌认证/两段发短信/resultType 与 _meta.serverInfo。
+
+历史说明：原版本以 initialize 做版本协商；2026-07-28 无状态协议删除了
+initialize/ping，改为每请求 params 自带 _meta 与 server/discover。本文件保留
+原有回归路径，仅把协议握手点迁移到新语法，工具数从 21 更新为 23。
 运行：python3 micromcp/test_micromcp.py
 """
 
@@ -22,6 +27,13 @@ BIN = os.path.join(HERE, "micromcp_native")
 MOCK = os.path.join(ROOT, "wr800", "mock_server.py")
 PASS = FAIL = 0
 
+# MCP 2026-07-28：无状态协议，每个请求的 params 必须自带 _meta
+META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+SINFO_KEY = "io.modelcontextprotocol/serverInfo"
+
 
 def check(name, cond, detail=""):
     global PASS, FAIL
@@ -31,13 +43,20 @@ def check(name, cond, detail=""):
         FAIL += 1; print("FAIL  ", name, detail)
 
 
+def with_meta(params=None):
+    p = dict(params or {})
+    p["_meta"] = META
+    return p
+
+
 def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 
 def rpc_http(url, method, params=None, id_=1, token=None):
+    # 自动注入每请求 _meta；调用方无需重复声明
     payload = json.dumps({"jsonrpc": "2.0", "id": id_, "method": method,
-                          "params": params or {}}).encode()
+                          "params": with_meta(params)}).encode()
     h = {"Content-Type": "application/json"}
     if token: h["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url + "/mcp", data=payload, headers=h)
@@ -52,7 +71,11 @@ def tool(url, name, args=None, id_=2, token=None):
     r, _ = rpc_http(url, "tools/call", {"name": name, "arguments": args or {}}, id_, token)
     if not r or "result" not in r:
         return r, None
-    c = r["result"].get("content", [])
+    result = r["result"]
+    # 2026-07-28：结构化结果优先；content[0].text 保留作纯文本结果兼容
+    if "structuredContent" in result:
+        return r, result["structuredContent"]
+    c = result.get("content", [])
     if not c: return r, None
     try: return r, json.loads(c[0]["text"])
     except ValueError: return r, c[0]["text"]
@@ -72,21 +95,28 @@ def main():
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True)
     reqs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "wr800_status", "arguments": {}}},
-        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "wr800_capabilities", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": with_meta()},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": with_meta()},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": with_meta({"name": "wr800_status", "arguments": {}})},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": with_meta({"name": "wr800_capabilities", "arguments": {}})},
     ]
     out, _ = p.communicate("\n".join(json.dumps(x) for x in reqs) + "\n", timeout=20)
     lines = [json.loads(l) for l in out.strip().split("\n") if l]
     check("stdio 4 responses", len(lines) == 4, len(lines))
     if len(lines) == 4:
-        check("stdio initialize", lines[0]["result"]["serverInfo"]["name"] == "micromcp")
-        check("stdio tools/list 14", len(lines[1]["result"]["tools"]) == 21,
+        disc = lines[0]["result"]
+        check("stdio discover resultType", disc.get("resultType") == "complete", disc)
+        check("stdio discover versions", disc.get("supportedVersions") == ["2026-07-28"], disc)
+        check("stdio discover serverInfo",
+              disc.get("_meta", {}).get(SINFO_KEY, {}).get("name") == "micromcp", disc)
+        check("stdio tools/list 23", len(lines[1]["result"]["tools"]) == 23,
               len(lines[1]["result"]["tools"]))
-        st = json.loads(lines[2]["result"]["content"][0]["text"])
+        check("stdio tools list resultType", lines[1]["result"].get("resultType") == "complete")
+        st = lines[2]["result"]["structuredContent"]
         check("stdio status version", st.get("cr_version", "").startswith("MZ32SA_"), st)
-        caps = json.loads(lines[3]["result"]["content"][0]["text"])
+        caps = lines[3]["result"]["structuredContent"]
         check("stdio capabilities unverified", any(x["capability"] == "unverified" for x in caps["tools"]))
     mock.terminate(); mock.wait()
 
@@ -102,8 +132,12 @@ def main():
     time.sleep(0.6)
     url = "http://127.0.0.1:{}".format(hp2)
     try:
-        r, st = rpc_http(url, "initialize", {"protocolVersion": "2024-11-05"})
-        check("http initialize", r and r["result"]["serverInfo"]["name"] == "micromcp", r)
+        r, st = rpc_http(url, "server/discover")
+        check("http discover resultType", r and r["result"].get("resultType") == "complete", r)
+        check("http discover versions",
+              r and r["result"].get("supportedVersions") == ["2026-07-28"], r)
+        check("http discover serverInfo",
+              r and r["result"].get("_meta", {}).get(SINFO_KEY, {}).get("name") == "micromcp", r)
         r, info = tool(url, "wr800_device_info")
         check("http device_info", info and info.get("cr_version", "").startswith("MZ32SA_"), info)
         r, sms = tool(url, "wr800_sms_list", {"limit": 5})
@@ -113,10 +147,11 @@ def main():
         check("http capacity", cap and "sms_nv_total" in cap, cap)
         r, net = tool(url, "wr800_network")
         check("http network", net and "network_type" in net, net)
-        # 写默认拒绝
+        # 写默认拒绝：2026-07-28 是工具执行错误 isError:true，不是协议 error
         r, prev = tool(url, "wr800_sms_send_preview", {"number": "10086", "message": "hi"}, id_=30)
         txt = r["result"]["content"][0]["text"] if r else ""
-        check("write disabled default", "--allow-write" in txt, txt)
+        check("write disabled default", "write tool disabled" in txt and r["result"].get("isError") is True,
+              r)
     finally:
         srv.terminate(); srv.wait(); mock2.terminate(); mock2.wait()
 

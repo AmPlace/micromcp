@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""HTTP 层回归：健康检查 Content-Length 精确性 + Bearer token 严格解析。
+"""HTTP 层回归：健康检查 Content-Length 精确性 + Bearer token 严格解析（适配 MCP 2026-07-28）。
 
 覆盖已修复的两个 bug：
 1. GET /health 的 Content-Length 曾声明 25，实际 body 22 字节 → 必须一致
 2. token 鉴权曾在整个请求串 strstr → 必须严格解析 Authorization: Bearer 头
 
+协议适配：initialize/ping 已在 2026-07-28 移除，鉴权探测请求改用
+server/discover，并在 params 中携带 _meta 协议版本。
 运行：python3 micromcp/test_http_auth.py
 """
-import http.client, os, socket, subprocess, sys, time
+import http.client, json, os, socket, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -15,6 +17,14 @@ BIN = os.path.join(HERE, "micromcp_native")
 MOCK = os.path.join(ROOT, "wr800", "mock_server.py")
 PASS = FAIL = 0
 TOKEN = "s3cr3t-token-xyz"
+
+# MCP 2026-07-28：每请求 params 必带 _meta
+META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+DISCOVER = json.dumps({"jsonrpc": "2.0", "id": 1,
+                       "method": "server/discover", "params": {"_meta": META}})
 
 
 def check(name, cond, detail=""):
@@ -49,8 +59,6 @@ def raw_request(port, method, path, headers=None, body=None):
 
 def test_slow_connection_does_not_block():
     """加固验证：半开连接不应阻塞后续正常请求（单线程服务的看门狗风险）。"""
-    import socket, subprocess
-    # 起一个独立服务
     mp = free_port(); hp = free_port()
     mock = subprocess.Popen([sys.executable, MOCK, "--port", str(mp)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -68,16 +76,12 @@ def test_slow_connection_does_not_block():
         # 半开连接占用；5 秒接收超时后服务应恢复，等待 6 秒再请求
         head, body = raw_request(hp, "POST", "/mcp",
                                  {"Authorization": "Bearer " + TOKEN,
-                                  "Content-Type": "application/json"},
-                                 '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}')
+                                  "Content-Type": "application/json"}, DISCOVER)
         ok = "200 OK" in head
         s.close()
     finally:
         srv.terminate(); srv.wait(); mock.terminate(); mock.wait()
     check("half-open connection does not block service", ok)
-
-
-# 在 main 结束前追加调用（若已运行 main 则跳过）
 
 
 def main():
@@ -104,40 +108,45 @@ def main():
               declared is not None and declared == len(body),
               "declared={} actual={} body={!r}".format(declared, len(body), body))
 
-        init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-
-        # Bug 2a: 正确 Bearer 头 → 200
+        # Bug 2a: 正确 Bearer 头 → 200，且 discover 结果为 2026-07-28 协议响应
         head, body = raw_request(hp, "POST", "/mcp",
                                  {"Authorization": "Bearer " + TOKEN,
-                                  "Content-Type": "application/json"}, init)
+                                  "Content-Type": "application/json"}, DISCOVER)
         check("valid bearer -> 200", "200 OK" in head, head[:80])
+        try:
+            d = json.loads(body.decode())
+            check("valid discover resultType", d.get("result", {}).get("resultType") == "complete", d)
+            check("valid discover versions",
+                  d.get("result", {}).get("supportedVersions") == ["2026-07-28"], d)
+        except Exception as e:
+            check("valid discover response", False, body[:120])
 
         # Bug 2b: 无 token → 401
         head, body = raw_request(hp, "POST", "/mcp",
-                                 {"Content-Type": "application/json"}, init)
+                                 {"Content-Type": "application/json"}, DISCOVER)
         check("no token -> 401", "401" in head, head[:80])
 
         # Bug 2c: 错误的 token → 401
         head, body = raw_request(hp, "POST", "/mcp",
                                  {"Authorization": "Bearer wrong-token",
-                                  "Content-Type": "application/json"}, init)
+                                  "Content-Type": "application/json"}, DISCOVER)
         check("wrong bearer -> 401", "401" in head, head[:80])
 
         # Bug 2d（关键回归）：token 出现在 body 里但不在 header → 必须 401
-        poisoned_body = init.replace("params", "params_" + TOKEN)
+        poisoned_body = DISCOVER.replace("params", "params_" + TOKEN)
         head, body = raw_request(hp, "POST", "/mcp",
                                  {"Content-Type": "application/json"}, poisoned_body)
         check("token in body only -> 401", "401" in head, head[:80])
 
         # Bug 2e: 其他 header 里带 token 但无 Authorization → 必须 401
         head, body = raw_request(hp, "POST", "/mcp",
-                                 {"X-Custom": TOKEN, "Content-Type": "application/json"}, init)
+                                 {"X-Custom": TOKEN, "Content-Type": "application/json"}, DISCOVER)
         check("token in other header -> 401", "401" in head, head[:80])
 
         # Bug 2f: 大小写不敏感的 authorization / bearer
         head, body = raw_request(hp, "POST", "/mcp",
                                  {"authorization": "bearer " + TOKEN,
-                                  "Content-Type": "application/json"}, init)
+                                  "Content-Type": "application/json"}, DISCOVER)
         check("case-insensitive bearer -> 200", "200 OK" in head, head[:80])
         test_slow_connection_does_not_block()
     finally:

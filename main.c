@@ -42,7 +42,6 @@ int main(int argc, char **argv) {
     server.allow_write = allow_write;
     if (token) snprintf(server.token, sizeof(server.token), "%s", token);
     if (iface) snprintf(server.iface, sizeof(server.iface), "%s", iface);
-    snprintf(server.protocol, sizeof(server.protocol), "2024-11-05");
 
     wr800_init(&ctx, host, pwd, allow_write);
     wr800_register_tools(&server, &ctx);
